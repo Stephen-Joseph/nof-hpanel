@@ -61,12 +61,21 @@ class DatabaseSsoController extends Controller
             $targetDb = null;
         }
 
+        $account->loadMissing('server');
+        $server = $account->server;
+        if (empty($server->pma_url)) {
+            return redirect()
+                ->route('accounts.databases', $account)
+                ->with('error', "phpMyAdmin is not set up on {$server->name}");
+        }
+
         // Random 64 hex characters (32 random bytes)
         $rawToken = bin2hex(random_bytes(32));
         $tokenHash = hash('sha256', $rawToken);
 
         PmaSsoToken::create([
             'account_id' => $account->id,
+            'server_id' => $server->id,
             'user_id' => $request->user()->id,
             'token_hash' => $tokenHash,
             'target_db' => $targetDb,
@@ -74,7 +83,7 @@ class DatabaseSsoController extends Controller
             'expires_at' => now()->addSeconds(60),
         ]);
 
-        $pmaUrl = rtrim((string) config('hpanel.pma_url', 'https://pma.nexorafox.in'), '/');
+        $pmaUrl = rtrim((string) $server->pma_url, '/');
 
         return redirect()->away($pmaUrl.'/signon.php?token='.$rawToken);
     }
@@ -110,55 +119,70 @@ class DatabaseSsoController extends Controller
      */
     public function redeem(Request $request, AgentClient $agentClient): JsonResponse
     {
-        // 1. IP restriction: loopback only
-        $clientIp = $request->ip();
-        if (! in_array($clientIp, ['127.0.0.1', '::1'], true)) {
-            abort(403, 'Forbidden');
-        }
-
-        // 2. Signature and timestamp verification
-        $timestamp = $request->header('X-Timestamp');
-        $signature = $request->header('X-Signature');
+        // 1. Signature, timestamp, and payload verification (node-authenticated HMAC)
+        $timestamp = $request->header('X-PMA-Timestamp');
+        $signature = $request->header('X-PMA-Signature');
         $token = $request->input('token');
+        $nodeIdRaw = $request->input('node_id');
 
-        if (! $timestamp || ! $signature || ! $token || ! is_string($token) || ! is_string($timestamp) || ! is_string($signature)) {
-            abort(403, 'Forbidden');
+        if (
+            ! is_string($timestamp)
+            || ! ctype_digit($timestamp)
+            || ! is_string($signature)
+            || $signature === ''
+            || ! is_string($token)
+            || $token === ''
+        ) {
+            return $this->forbiddenRedeemResponse();
         }
 
-        // 30 second maximum timestamp skew
-        if (abs(time() - (int) $timestamp) > 30) {
-            abort(403, 'Forbidden');
+        $nodeId = filter_var($nodeIdRaw, FILTER_VALIDATE_INT);
+        if ($nodeId === false || $nodeId <= 0) {
+            return $this->forbiddenRedeemResponse();
+        }
+
+        // 60 second maximum timestamp skew
+        if (abs(time() - (int) $timestamp) > 60) {
+            return $this->forbiddenRedeemResponse();
         }
 
         $secret = (string) config('hpanel.pma_shared_secret');
-        if (empty($secret)) {
-            abort(403, 'Forbidden');
+        if ($secret === '') {
+            return $this->forbiddenRedeemResponse();
         }
 
-        $expectedSignature = hash_hmac('sha256', $timestamp.'.'.$token, $secret);
+        $expectedSignature = hash_hmac('sha256', $timestamp.'.'.$token.'.'.$nodeId, $secret);
         if (! hash_equals($expectedSignature, $signature)) {
-            abort(403, 'Forbidden');
+            return $this->forbiddenRedeemResponse();
         }
 
-        // 3. Token lookup & single-use verification
+        // 2. Token lookup, server binding, and atomic single-use consumption
         $tokenHash = hash('sha256', $token);
         /** @var PmaSsoToken|null $tokenRecord */
         $tokenRecord = PmaSsoToken::with(['account.server'])->where('token_hash', $tokenHash)->first();
 
-        if (! $tokenRecord || ! $tokenRecord->isValid()) {
-            abort(403, 'Forbidden');
+        if (! $tokenRecord || $tokenRecord->server_id === null || (int) $tokenRecord->server_id !== $nodeId) {
+            return $this->forbiddenRedeemResponse();
         }
 
-        // Mark consumed immediately
-        $tokenRecord->markUsed();
-
-        // 4. Provision temporary user on agent
         $account = $tokenRecord->account;
-        $server = $account?->server;
-        if (! $server) {
-            abort(403, 'Forbidden');
+        $server = $account->server;
+        if ((int) $server->id !== $nodeId) {
+            return $this->forbiddenRedeemResponse();
         }
 
+        $consumed = PmaSsoToken::query()
+            ->whereKey($tokenRecord->id)
+            ->where('server_id', $nodeId)
+            ->whereNull('used_at')
+            ->where('expires_at', '>', now())
+            ->update(['used_at' => now()]);
+
+        if ($consumed !== 1) {
+            return $this->forbiddenRedeemResponse();
+        }
+
+        // 3. Provision temporary MariaDB user strictly on the token's assigned node
         try {
             $response = $agentClient->execute(
                 server: $server,
@@ -169,20 +193,25 @@ class DatabaseSsoController extends Controller
                 ]
             );
         } catch (\Throwable $e) {
-            abort(403, 'Forbidden');
+            return $this->forbiddenRedeemResponse();
         }
 
-        $data = $response['data'] ?? [];
+        if (! $response['success']) {
+            return $this->forbiddenRedeemResponse();
+        }
+
+        $data = $response['data'];
         $dbUser = $data['db_user'] ?? null;
         $dbPass = $data['db_password'] ?? null;
 
-        if (! $dbUser || ! $dbPass) {
-            abort(403, 'Forbidden');
+        if (! is_string($dbUser) || $dbUser === '' || ! is_string($dbPass) || $dbPass === '') {
+            return $this->forbiddenRedeemResponse();
         }
 
-        // 5. Record session in database for scheduled pruning
+        // 4. Record temporary session for 30-minute scheduled revocation across nodes
         PmaSsoSession::create([
             'account_id' => $account->id,
+            'server_id' => $server->id,
             'user_id' => $tokenRecord->user_id,
             'db_user' => $dbUser,
             'target_db' => $tokenRecord->target_db,
@@ -196,6 +225,11 @@ class DatabaseSsoController extends Controller
         ]);
     }
 
+    private function forbiddenRedeemResponse(): JsonResponse
+    {
+        return response()->json(['message' => 'Forbidden'], 403);
+    }
+
     /**
      * End phpMyAdmin SSO session and revoke temporary MariaDB credentials.
      */
@@ -204,20 +238,19 @@ class DatabaseSsoController extends Controller
         if (auth()->check()) {
             $sessions = PmaSsoSession::where('user_id', auth()->id())
                 ->whereNull('revoked_at')
-                ->with(['account.server'])
+                ->with(['server', 'account.server'])
                 ->get();
 
             foreach ($sessions as $session) {
-                if ($session->account?->server) {
-                    try {
-                        $agentClient->execute(
-                            server: $session->account->server,
-                            action: 'db.sso_revoke',
-                            payload: ['db_user' => $session->db_user]
-                        );
-                    } catch (\Throwable $e) {
-                        // Suppress agent error during logout
-                    }
+                $server = $session->server ?? $session->account->server;
+                try {
+                    $agentClient->execute(
+                        server: $server,
+                        action: 'db.sso_revoke',
+                        payload: ['db_user' => $session->db_user]
+                    );
+                } catch (\Throwable $e) {
+                    // Suppress agent error during logout
                 }
                 $session->update(['revoked_at' => now()]);
             }

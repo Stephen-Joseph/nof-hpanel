@@ -24,14 +24,15 @@ Every database and database user created by an account must adhere to strict pre
 - External commands in the Go Agent run strictly with argument arrays (e.g., `exec.CommandContext(ctx, "mysql", "--defaults-file=/etc/mysql/debian.cnf")`).
 - **Zero Cleartext Exposure in Process Tables**: SQL commands containing user credentials or passwords are fed into the MariaDB client via `cmd.Stdin` pipes. Passwords never appear as command-line arguments in `ps aux` or process tables.
 
-### 2.3 Single-Use Signed phpMyAdmin SSO
-- Database users and hosting accounts can initiate one-click single-sign-on sessions into phpMyAdmin.
-- **Token Generation**: The panel issues a cryptographically random, 64-character hexadecimal token (32 random bytes) expiring in 60 seconds (`expires_at`), stored hashed with SHA-256 in `pma_sso_tokens`.
-- **Browser Redirect**: Browser redirects to `https://pma.nexorafox.in/signon.php?token=<raw_token>`.
-- **Internal Loopback Redemption**: phpMyAdmin's `signon.php` calls `POST /internal/pma/redeem` on the panel via `127.0.0.1` signed with `PANEL_PMA_SHARED_SECRET` (HMAC-SHA256 over timestamp + token, 30s skew).
-- **Temporary MariaDB User**: The agent provisions a temporary MariaDB user `pma_<random>` with `MAX_USER_CONNECTIONS 2` and `GRANT ALL` strictly on `<account>\_%`.* (no global privileges or `SHOW DATABASES`).
-- **Session Tracking & Pruning**: The session is recorded in `pma_sso_sessions`. A scheduled job (`PrunePmaSsoSessionsJob`) runs every 10 minutes to automatically drop sessions older than 30 minutes via `db.sso_revoke`.
-- **Single-Use Replay Protection**: Upon first use, the token is permanently marked consumed (`used_at = now()`). Any replay or second access attempt is immediately rejected with HTTP 403 Forbidden.
+### 2.3 Single-Use Signed phpMyAdmin SSO (Per-Node)
+- Database users and hosting accounts can initiate one-click single-sign-on sessions into their assigned server node's isolated phpMyAdmin instance.
+- **Per-Node URL Configuration (`servers.pma_url`)**: Each server node stores an optional unique `pma_url` (HTTPS host-only, e.g. `https://pma.nexorafox.in` for Node 1, no path). If a node has no `pma_url` configured, "Open phpMyAdmin" refuses to guess a URL from the hostname and shows `"phpMyAdmin is not set up on <node name>"`. Administrators can test `<pma_url>/signon.php` directly from Server Nodes (`Test phpMyAdmin`), expecting HTTP 403 when called without a token.
+- **Token Generation**: The panel issues a cryptographically random, 64-character hexadecimal token (32 random bytes) expiring in 60 seconds (`expires_at`), stored hashed with SHA-256 in `pma_sso_tokens` and bound to `account_id`, `server_id`, `user_id`, and optional `target_db`.
+- **Browser Redirect**: Browser redirects to `<pma_url>/signon.php?token=<raw_token>`. Requests to `signon.php` without a valid token always return HTTP 403.
+- **Cross-Node Authenticated Redemption**: `signon.php` reads `/etc/hpanel-pma.ini` (`root:www-data 0640` outside `/var/www/pma`) and sends `POST /internal/pma/redeem` with JSON `{token, node_id}` plus `X-PMA-Timestamp` and `X-PMA-Signature = HMAC-SHA256(PANEL_PMA_SHARED_SECRET, "<timestamp>.<token>.<node_id>")` (verified with `hash_equals`, 60-second skew window, rate-limited at 30/min per IP). The panel requires `node_id` to match the token's `server_id`, atomically consumes the token (`used_at`), calls `db.sso_create` strictly on that node, and returns HTTP 403 with zero detail on every failure.
+- **Temporary MariaDB User**: The agent first verifies the Linux account exists on that node, then provisions a temporary MariaDB user `pma_<random>` on `'localhost'` with `MAX_USER_CONNECTIONS 2` and `GRANT ALL` strictly on `` `<account>\_%`.* `` (no global privileges or `SHOW DATABASES`).
+- **Session Tracking & Pruning**: The session is recorded in `pma_sso_sessions`. A scheduled job (`PrunePmaSsoSessionsJob` via `pma:prune-sessions`) runs every 10 minutes to drop temporary users older than 30 minutes across every node via `db.sso_revoke`.
+- **Installation**: Use `deploy/install-pma.sh` (or `deploy/install-node.sh --with-pma`) with `PMA_DOMAIN`, `PANEL_URL`, and `NODE_ID` to install checksum-verified phpMyAdmin (`auth_type=signon`, `SignonSession=hpanel_pma`, `host=127.0.0.1`, `AllowRoot=false`, `AllowArbitraryServer=false`), prompt hidden for `/etc/hpanel-pma.ini`, configure Nginx + Let's Encrypt TLS, and verify `signon.php` returns HTTP 403 without a token.
 
 ### 2.4 SQL Import & Security Hardening
 - **Stream Processing**: The agent streams SQL dumps (`.sql` and `.sql.gz`) over `stdin` directly into `mysql`.

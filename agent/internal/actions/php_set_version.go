@@ -40,6 +40,8 @@ type PhpSetVersionAction struct {
 	vhostAvailableDir string // e.g. /etc/nginx/sites-available
 	vhostEnabledDir   string // e.g. /etc/nginx/sites-enabled
 	socketDir         string // e.g. /run/php
+	homeBaseDir       string // e.g. /home
+	fs                actionFS
 	socketWaitMax     time.Duration
 	isLinux           bool
 	checkInstalled    bool
@@ -52,6 +54,8 @@ func NewPhpSetVersionAction() *PhpSetVersionAction {
 		vhostAvailableDir: "/etc/nginx/sites-available",
 		vhostEnabledDir:   "/etc/nginx/sites-enabled",
 		socketDir:         "/run/php",
+		homeBaseDir:       "/home",
+		fs:                osActionFS{},
 		socketWaitMax:     10 * time.Second,
 		isLinux:           runtime.GOOS == "linux",
 		checkInstalled:    runtime.GOOS == "linux",
@@ -65,10 +69,22 @@ func NewPhpSetVersionActionForTest(executor commandExecutor, poolBaseDir, availD
 		vhostAvailableDir: availDir,
 		vhostEnabledDir:   enabledDir,
 		socketDir:         socketDir,
+		homeBaseDir:       filepath.Join(filepath.Dir(availDir), "home"),
+		fs:                newTestTrackedFS(),
 		socketWaitMax:     200 * time.Millisecond,
 		isLinux:           true,
 		checkInstalled:    false,
 	}
+}
+
+func (a *PhpSetVersionAction) WithHomeBaseDir(dir string) *PhpSetVersionAction {
+	a.homeBaseDir = dir
+	return a
+}
+
+func (a *PhpSetVersionAction) WithFS(fs actionFS) *PhpSetVersionAction {
+	a.fs = fs
+	return a
 }
 
 func (a *PhpSetVersionAction) Name() string {
@@ -176,6 +192,29 @@ func (a *PhpSetVersionAction) Execute(ctx context.Context, payload []byte, dryRu
 		}
 	}
 
+	homeBaseDir := a.homeBaseDir
+	if homeBaseDir == "" {
+		homeBaseDir = "/home"
+	}
+	fs := a.fs
+	if fs == nil {
+		fs = osActionFS{}
+	}
+
+	steps := map[string]string{}
+	logs := []string{}
+
+	if !dryRun && a.isLinux {
+		if err := ensureAccountLogsInBase(ctx, nil, fs, homeBaseDir, p.Username); err != nil {
+			return &ActionResult{
+				Success: false,
+				Error:   err.Error(),
+				Data:    map[string]any{"steps": steps},
+				Logs:    append(logs, err.Error()),
+			}, err
+		}
+	}
+
 	vhostContent, err := RenderVhostConfig(VhostTemplateData{
 		Username:            p.Username,
 		Domain:              p.Domain,
@@ -218,9 +257,6 @@ func (a *PhpSetVersionAction) Execute(ctx context.Context, payload []byte, dryRu
 			},
 		}, nil
 	}
-
-	steps := map[string]string{}
-	logs := []string{}
 
 	// Backup previous pool if it existed
 	var prevPoolBackup []byte
@@ -337,7 +373,7 @@ func (a *PhpSetVersionAction) Execute(ctx context.Context, payload []byte, dryRu
 	steps["update_vhost"] = "done"
 
 	// 5. Test nginx: nginx -t
-	if out, err := a.executor.CombinedOutput(ctx, "nginx", "-t"); err != nil {
+	if out, err := runNginxTestWithLogRecovery(ctx, a.executor, fs, homeBaseDir, []string{p.Username}); err != nil {
 		rollbackVhost()
 		rollbackPool()
 		_ = a.executor.Run(ctx, "systemctl", "reload", fpmSvc)

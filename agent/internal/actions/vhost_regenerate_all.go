@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -33,25 +32,54 @@ type VhostRegenerateAllPayload struct {
 }
 
 type VhostRegenerateAllAction struct {
+	executor          commandExecutor
 	vhostAvailableDir string
 	vhostEnabledDir   string
+	homeBaseDir       string
+	fs                actionFS
 	isLinux           bool
 }
 
 func NewVhostRegenerateAllAction() *VhostRegenerateAllAction {
 	return &VhostRegenerateAllAction{
+		executor:          osCommandExecutor{},
 		vhostAvailableDir: "/etc/nginx/sites-available",
 		vhostEnabledDir:   "/etc/nginx/sites-enabled",
+		homeBaseDir:       "/home",
+		fs:                osActionFS{},
 		isLinux:           true,
 	}
 }
 
 func NewVhostRegenerateAllActionForTest(availDir, enabledDir string) *VhostRegenerateAllAction {
 	return &VhostRegenerateAllAction{
+		executor:          osCommandExecutor{},
 		vhostAvailableDir: availDir,
 		vhostEnabledDir:   enabledDir,
+		homeBaseDir:       filepath.Join(filepath.Dir(availDir), "home"),
+		fs:                newTestTrackedFS(),
 		isLinux:           false,
 	}
+}
+
+func (a *VhostRegenerateAllAction) WithExecutor(exec commandExecutor) *VhostRegenerateAllAction {
+	a.executor = exec
+	return a
+}
+
+func (a *VhostRegenerateAllAction) WithFS(fs actionFS) *VhostRegenerateAllAction {
+	a.fs = fs
+	return a
+}
+
+func (a *VhostRegenerateAllAction) WithHomeBaseDir(dir string) *VhostRegenerateAllAction {
+	a.homeBaseDir = dir
+	return a
+}
+
+func (a *VhostRegenerateAllAction) WithIsLinux(b bool) *VhostRegenerateAllAction {
+	a.isLinux = b
+	return a
 }
 
 func (a *VhostRegenerateAllAction) Name() string {
@@ -112,10 +140,25 @@ func (a *VhostRegenerateAllAction) Execute(ctx context.Context, payload []byte, 
 		logs = append(logs, fmt.Sprintf("warning: could not ensure acme directories: %v", err))
 	}
 
+	executor := a.executor
+	if executor == nil {
+		executor = osCommandExecutor{}
+	}
+	homeBaseDir := a.homeBaseDir
+	if homeBaseDir == "" {
+		homeBaseDir = "/home"
+	}
+	fs := a.fs
+	if fs == nil {
+		fs = osActionFS{}
+	}
+
 	// Map of original file to backup file
 	backups := make(map[string]string)
 	createdFiles := make([]string, 0)
 	var regeneratedDomains []string
+	seenUsers := make(map[string]struct{})
+	var allowedUsers []string
 
 	rollback := func() {
 		logs = append(logs, "rolling back all regenerated vhosts to backups...")
@@ -141,11 +184,15 @@ func (a *VhostRegenerateAllAction) Execute(ctx context.Context, payload []byte, 
 		availPath := filepath.Join(a.vhostAvailableDir, fmt.Sprintf("%s.conf", item.Domain))
 		enabledPath := filepath.Join(a.vhostEnabledDir, fmt.Sprintf("%s.conf", item.Domain))
 
+		username := item.Username
 		customBlock := ""
 		if existingBytes, err := os.ReadFile(availPath); err == nil {
 			// Extract custom block
 			if extracted, ok := ExtractCustomBlock(string(existingBytes)); ok {
 				customBlock = extracted
+			}
+			if username == "" {
+				username = detectAccountUsernameFromVhost(string(existingBytes))
 			}
 			// Create backup
 			bakPath := availPath + ".bak"
@@ -155,7 +202,7 @@ func (a *VhostRegenerateAllAction) Execute(ctx context.Context, payload []byte, 
 		}
 
 		data := VhostTemplateData{
-			Username:            item.Username,
+			Username:            username,
 			Domain:              item.Domain,
 			ServerNames:         item.ServerNames,
 			DocumentRoot:        item.DocumentRoot,
@@ -173,17 +220,29 @@ func (a *VhostRegenerateAllAction) Execute(ctx context.Context, payload []byte, 
 			CustomBlock:         customBlock,
 		}
 
+		if username != "" {
+			if err := ensureAccountLogsInBase(ctx, nil, fs, homeBaseDir, username); err != nil {
+				rollback()
+				logs = append(logs, err.Error())
+				return &ActionResult{Success: false, Error: err.Error(), Logs: logs}, err
+			}
+			if _, ok := seenUsers[username]; !ok {
+				seenUsers[username] = struct{}{}
+				allowedUsers = append(allowedUsers, username)
+			}
+		}
+
 		rendered, err := RenderVhostConfig(data)
 		if err != nil {
 			rollback()
 			errStr := fmt.Sprintf("failed to render vhost for %s: %v", item.Domain, err)
-			return &ActionResult{Success: false, Error: errStr, Logs: logs}, fmt.Errorf(errStr)
+			return &ActionResult{Success: false, Error: errStr, Logs: logs}, fmt.Errorf("%s", errStr)
 		}
 
 		if err := WriteConfigFileAtomically(availPath, []byte(rendered), 0640); err != nil {
 			rollback()
 			errStr := fmt.Sprintf("failed to write vhost for %s: %v", item.Domain, err)
-			return &ActionResult{Success: false, Error: errStr, Logs: logs}, fmt.Errorf(errStr)
+			return &ActionResult{Success: false, Error: errStr, Logs: logs}, fmt.Errorf("%s", errStr)
 		}
 		createdFiles = append(createdFiles, availPath)
 
@@ -196,25 +255,22 @@ func (a *VhostRegenerateAllAction) Execute(ctx context.Context, payload []byte, 
 
 	// Run nginx -t once at the end
 	if a.isLinux {
-		if _, err := exec.LookPath("nginx"); err == nil {
-			cmdTest := exec.CommandContext(ctx, "nginx", "-t")
-			if out, err := cmdTest.CombinedOutput(); err != nil {
-				rollback()
-				errStr := fmt.Sprintf("nginx syntax test failed: %s", strings.TrimSpace(string(out)))
-				logs = append(logs, errStr)
-				return &ActionResult{
-					Success: false,
-					Error:   errStr,
-					Logs:    logs,
-				}, fmt.Errorf(errStr)
-			}
+		if out, err := runNginxTestWithLogRecovery(ctx, executor, fs, homeBaseDir, allowedUsers); err != nil {
+			rollback()
+			errStr := fmt.Sprintf("nginx syntax test failed: %s", strings.TrimSpace(string(out)))
+			logs = append(logs, errStr)
+			return &ActionResult{
+				Success: false,
+				Error:   errStr,
+				Logs:    logs,
+			}, fmt.Errorf("%s", errStr)
 		}
 
 		// Reload Nginx
-		if _, err := exec.LookPath("systemctl"); err == nil {
-			_ = exec.CommandContext(ctx, "systemctl", "reload", "nginx").Run()
-		} else if _, err := exec.LookPath("nginx"); err == nil {
-			_ = exec.CommandContext(ctx, "nginx", "-s", "reload").Run()
+		if _, err := executor.LookPath("systemctl"); err == nil {
+			_ = executor.Run(ctx, "systemctl", "reload", "nginx")
+		} else if _, err := executor.LookPath("nginx"); err == nil {
+			_ = executor.Run(ctx, "nginx", "-s", "reload")
 		}
 	}
 

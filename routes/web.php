@@ -7,12 +7,22 @@ use App\Http\Controllers\DatabaseSsoController;
 use App\Http\Controllers\DeployScriptController;
 use App\Http\Controllers\Internal\GitHubDeployWebhookController;
 use App\Http\Controllers\LogDownloadController;
+use App\Livewire\Admin\SystemUpdatesManager;
+use App\Livewire\Admin\WebServerConfigManager;
+use App\Livewire\ApiIntegration\ApiOverview;
+use App\Livewire\ApiIntegration\RequestLogViewer;
+use App\Livewire\ApiIntegration\TokenCreate;
+use App\Livewire\ApiIntegration\TokenManager;
+use App\Livewire\ApiIntegration\WebhookManager;
+use App\Livewire\Domains\WebServerSettings;
 use App\Models\Account;
 use App\Models\AgentJob;
 use App\Models\AuditLog;
 use App\Models\Domain;
 use App\Models\Package;
 use App\Models\Server;
+use Illuminate\Foundation\Http\Middleware\PreventRequestForgery;
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Session\Middleware\StartSession;
 use Illuminate\Support\Facades\Route;
 use Illuminate\View\Middleware\ShareErrorsFromSession;
@@ -76,11 +86,11 @@ Route::middleware('auth')->group(function () {
             return view('admin.usage.index');
         })->middleware('can:create,'.Account::class)->name('admin.usage.index');
 
-        Route::get('/admin/web-server', App\Livewire\Admin\WebServerConfigManager::class)
+        Route::get('/admin/web-server', WebServerConfigManager::class)
             ->middleware('can:viewAny,'.Server::class)
             ->name('admin.web-server.index');
 
-        Route::get('/admin/updates', App\Livewire\Admin\SystemUpdatesManager::class)
+        Route::get('/admin/updates', SystemUpdatesManager::class)
             ->middleware('can:viewAny,'.Server::class)
             ->name('admin.updates.index');
 
@@ -227,17 +237,17 @@ Route::middleware('auth')->group(function () {
         return view('domains.nginx', ['domain' => $domain]);
     })->middleware('can:update,domain')->name('domains.nginx');
 
-    Route::get('/domains/{domain}/web-server', App\Livewire\Domains\WebServerSettings::class)
+    Route::get('/domains/{domain}/web-server', WebServerSettings::class)
         ->middleware('can:update,domain')
         ->name('domains.web-server');
 
     // API Integration
     Route::prefix('api-integration')->name('api.integration.')->middleware('verified')->group(function () {
-        Route::get('/', App\Livewire\ApiIntegration\ApiOverview::class)->name('overview');
-        Route::get('/tokens', App\Livewire\ApiIntegration\TokenManager::class)->name('tokens');
-        Route::get('/tokens/create', App\Livewire\ApiIntegration\TokenCreate::class)->name('tokens.create');
-        Route::get('/webhooks', App\Livewire\ApiIntegration\WebhookManager::class)->name('webhooks');
-        Route::get('/logs', App\Livewire\ApiIntegration\RequestLogViewer::class)->name('logs');
+        Route::get('/', ApiOverview::class)->name('overview');
+        Route::get('/tokens', TokenManager::class)->name('tokens');
+        Route::get('/tokens/create', TokenCreate::class)->name('tokens.create');
+        Route::get('/webhooks', WebhookManager::class)->name('webhooks');
+        Route::get('/logs', RequestLogViewer::class)->name('logs');
         Route::get('/docs', function () {
             return view('api-integration.docs');
         })->name('docs');
@@ -263,6 +273,13 @@ Route::get('/ui-kit', function () {
 
 // phpMyAdmin SSO Internal Redeem & Logout
 Route::post('/internal/pma/redeem', [DatabaseSsoController::class, 'redeem'])
+    ->withoutMiddleware([
+        StartSession::class,
+        ShareErrorsFromSession::class,
+        PreventRequestForgery::class,
+        ValidateCsrfToken::class,
+    ])
+    ->middleware('throttle:pma_redeem')
     ->name('internal.pma.redeem');
 
 Route::get('/pma/logout', [DatabaseSsoController::class, 'logout'])
@@ -273,8 +290,8 @@ Route::post('/internal/deploy/github', GitHubDeployWebhookController::class)
     ->withoutMiddleware([
         StartSession::class,
         ShareErrorsFromSession::class,
-        \Illuminate\Foundation\Http\Middleware\PreventRequestForgery::class,
-        \Illuminate\Foundation\Http\Middleware\ValidateCsrfToken::class,
+        PreventRequestForgery::class,
+        ValidateCsrfToken::class,
     ])
     ->middleware('throttle:30,1')
     ->name('internal.deploy.github');
@@ -284,5 +301,3 @@ Route::get('/deploy/{script}', DeployScriptController::class)
     ->middleware('throttle:30,1')
     ->where('script', '.*')
     ->name('deploy.script');
-
-

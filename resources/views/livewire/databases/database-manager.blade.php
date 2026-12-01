@@ -28,6 +28,12 @@
         </x-ui.chip>
     @endif
 
+    @if (session()->has('error'))
+        <x-ui.chip variant="danger" size="lg" class="w-full justify-start py-2.5 px-4 rounded-2xl">
+            {{ session('error') }}
+        </x-ui.chip>
+    @endif
+
     <!-- Generated Password Notice (Shown Once) -->
     @if ($generatedPasswordNotice)
         <x-ui.card class="border-amber-500/30 bg-amber-50/40 dark:bg-amber-950/20">

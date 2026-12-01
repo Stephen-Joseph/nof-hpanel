@@ -72,6 +72,11 @@
                                 @if ($srv->edge_host)
                                     <span class="block text-[11px] font-mono text-primary-500">{{ $srv->edge_host }} &middot; {{ $srv->public_ip }}</span>
                                 @endif
+                                @if ($srv->pma_url)
+                                    <span class="block text-[11px] font-mono text-muted">PMA: {{ $srv->pma_url }}</span>
+                                @else
+                                    <span class="block text-[11px] text-amber-600 dark:text-amber-400">PMA: Not configured</span>
+                                @endif
                             </td>
                             <td class="px-6 py-4 whitespace-nowrap text-xs font-mono">
                                 <span class="text-main font-medium">{{ $srv->private_ip }}</span>

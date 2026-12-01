@@ -104,10 +104,16 @@ class IssueSslCertificateJob implements ShouldQueue
         );
 
         $payload = [
+            'username' => $account->linux_username,
             'domain' => $this->domain->domain,
+            'document_root' => $this->domain->document_root,
             'email' => $this->email,
             'alt_names' => $this->altNames,
             'agree_tos' => true,
+            'app_profile' => $this->domain->app_profile->value,
+            'php_version' => $this->domain->php_version,
+            'force_https' => (bool) $this->domain->force_https,
+            'www_redirect' => $this->domain->www_redirect->value,
             'node_public_ip' => $server?->public_ip,
         ];
 

@@ -390,6 +390,14 @@ class DatabaseManager extends Component
     {
         $this->authorize('view', $this->account);
 
+        $this->account->loadMissing('server');
+        $server = $this->account->server;
+        if (empty($server->pma_url)) {
+            session()->flash('error', "phpMyAdmin is not set up on {$server->name}");
+
+            return null;
+        }
+
         $params = ['account' => $this->account];
         if ($databaseId) {
             $db = $this->account->databases()->findOrFail($databaseId);

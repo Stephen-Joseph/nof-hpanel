@@ -32,6 +32,8 @@ LOGS_DIR="/var/log/panel-agent"
 DATA_DIR="/var/lib/panel-agent"
 LOG_CAPTURE_FILE="/tmp/hpanel-node-install.log"
 ENABLE_QUOTA="${ENABLE_QUOTA:-false}"
+WITH_PMA=false
+PMA_DOMAIN="${PMA_DOMAIN:-}"
 
 # Parse CLI flags early (so --dry-run and --help take effect before any installation)
 while [[ $# -gt 0 ]]; do
@@ -84,6 +86,15 @@ while [[ $# -gt 0 ]]; do
             SKIP_FIREWALL=true
             shift
             ;;
+        --with-pma)
+            WITH_PMA=true
+            shift
+            ;;
+        --pma-domain)
+            PMA_DOMAIN="$2"
+            WITH_PMA=true
+            shift 2
+            ;;
         --help|-h)
             echo "Usage: $0 [OPTIONS]"
             echo "Options:"
@@ -98,6 +109,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --location REGION       Geographic / datacenter location tag (e.g. LON-1, NYC-1)"
             echo "  --agent-port PORT       Port for agent service (default: 8443)"
             echo "  --skip-firewall         Skip UFW configuration"
+            echo "  --with-pma              Install isolated per-node phpMyAdmin SSO after node enrollment"
+            echo "  --pma-domain DOMAIN     Public HTTPS domain for phpMyAdmin SSO (implies --with-pma)"
             exit 0
             ;;
         *)
@@ -682,6 +695,45 @@ if [ "$DRY_RUN" = false ]; then
                 journalctl -u hpanel-agent -n 30 --no-pager >&2 || true
                 exit 1
             fi
+        fi
+    fi
+fi
+
+# Optional Per-Node Isolated phpMyAdmin SSO Installation (--with-pma)
+if [ "$WITH_PMA" = true ]; then
+    echo ""
+    echo -e "${BLUE}[Optional] Installing isolated phpMyAdmin SSO on this node...${NC}"
+    ENROLLED_NODE_ID="${NODE_ID:-}"
+    if [ -z "$ENROLLED_NODE_ID" ] && [ -f "$ENROLLED_FILE" ]; then
+        ENROLLED_NODE_ID=$(jq -r '.server.id // empty' "$ENROLLED_FILE" 2>/dev/null || true)
+    fi
+
+    if [ "$DRY_RUN" = true ]; then
+        echo "[DRY-RUN] Would run install-pma.sh for node_id='${ENROLLED_NODE_ID:-pending}' panel_url='${PANEL_URL:-unset}' pma_domain='${PMA_DOMAIN:-prompt}'"
+    else
+        LOCAL_PMA_INSTALLER="${SCRIPT_DIR}/deploy/install-pma.sh"
+        TMP_PMA_INSTALLER=""
+        if [ -f "$LOCAL_PMA_INSTALLER" ]; then
+            PMA_INSTALLER_SCRIPT="$LOCAL_PMA_INSTALLER"
+        else
+            [ -n "$PANEL_URL" ] || { echo -e "${RED}Error: --panel-url is required to fetch install-pma.sh.${NC}" >&2; exit 1; }
+            TMP_PMA_INSTALLER=$(mktemp /tmp/hpanel-install-pma.XXXXXX.sh)
+            curl --proto '=https' --tlsv1.2 -fsSL "${PANEL_URL%/}/deploy/install-pma.sh" -o "$TMP_PMA_INSTALLER"
+            chmod +x "$TMP_PMA_INSTALLER"
+            PMA_INSTALLER_SCRIPT="$TMP_PMA_INSTALLER"
+        fi
+
+        PMA_ARGS=(--panel-url "$PANEL_URL")
+        if [ -n "$ENROLLED_NODE_ID" ]; then
+            PMA_ARGS+=(--node-id "$ENROLLED_NODE_ID")
+        fi
+        if [ -n "$PMA_DOMAIN" ]; then
+            PMA_ARGS+=(--pma-domain "$PMA_DOMAIN")
+        fi
+
+        bash "$PMA_INSTALLER_SCRIPT" "${PMA_ARGS[@]}"
+        if [ -n "$TMP_PMA_INSTALLER" ]; then
+            rm -f "$TMP_PMA_INSTALLER"
         fi
     fi
 fi

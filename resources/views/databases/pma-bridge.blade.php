@@ -28,9 +28,13 @@
                 <a href="{{ route('accounts.databases', $account) }}" class="inline-flex items-center px-4 py-2 border border-slate-700 rounded-lg text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition">
                     Return to Databases
                 </a>
-                <button type="button" onclick="alert('In production, this connects to the isolated phpMyAdmin instance on https://pma.{{ $account->server->hostname }}/');" class="inline-flex items-center px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg shadow transition">
-                    Open Database Console
-                </button>
+                @if ($account->server?->pma_url)
+                    <a href="{{ rtrim($account->server->pma_url, '/') }}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg shadow transition">
+                        Open Database Console
+                    </a>
+                @else
+                    <span class="text-xs text-amber-400">phpMyAdmin is not set up on {{ $account->server?->name ?? 'this node' }}</span>
+                @endif
             </div>
         </div>
     </div>

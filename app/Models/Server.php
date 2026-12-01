@@ -24,6 +24,7 @@ use Illuminate\Support\Str;
  * @property string|null $edge_host
  * @property Carbon|null $edge_dns_checked_at
  * @property bool $edge_dns_ok
+ * @property string|null $pma_url
  * @property string $agent_url
  * @property string|null $agent_hmac_secret
  * @property ServerStatus $status
@@ -48,6 +49,7 @@ use Illuminate\Support\Str;
     'edge_host',
     'edge_dns_checked_at',
     'edge_dns_ok',
+    'pma_url',
     'agent_url',
     'agent_hmac_secret',
     'status',

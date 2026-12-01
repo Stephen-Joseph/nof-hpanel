@@ -30,5 +30,9 @@ class AppServiceProvider extends ServiceProvider
 
             return Limit::perMinute($limit)->by((string) ($request->user()?->id ?: $request->ip()));
         });
+
+        RateLimiter::for('pma_redeem', function (Request $request) {
+            return Limit::perMinute(30)->by((string) $request->ip());
+        });
     }
 }

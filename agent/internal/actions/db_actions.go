@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -742,10 +743,49 @@ type DbSsoCreatePayload struct {
 	Database        string `json:"database,omitempty"`
 }
 
-type DbSsoCreateAction struct{}
+type DbSsoCreateAction struct {
+	accountExistsFn func(username string) error
+	sqlRunner       func(ctx context.Context, sqlQuery string, dryRun bool) ([]byte, error)
+}
 
 func NewDbSsoCreateAction() *DbSsoCreateAction {
 	return &DbSsoCreateAction{}
+}
+
+// NewDbSsoCreateActionWithDeps creates a DbSsoCreateAction with injected existence check and SQL runner (for testing).
+func NewDbSsoCreateActionWithDeps(
+	accountExistsFn func(username string) error,
+	sqlRunner func(ctx context.Context, sqlQuery string, dryRun bool) ([]byte, error),
+) *DbSsoCreateAction {
+	return &DbSsoCreateAction{
+		accountExistsFn: accountExistsFn,
+		sqlRunner:       sqlRunner,
+	}
+}
+
+func defaultAccountExistsOnNode(username string) error {
+	if _, err := user.Lookup(username); err != nil {
+		return fmt.Errorf("hosting account '%s' does not exist on this node: %w", username, err)
+	}
+
+	homeDir := filepath.Join("/home", username)
+	info, err := os.Stat(homeDir)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("hosting account home directory '%s' not found on this node", homeDir)
+	}
+
+	return nil
+}
+
+func buildPmaSsoGrantSql(accountUsername, pmaUser, pmaPass string) string {
+	// Strictly grant only on the account's database prefix pattern `<account>\_%`.*
+	// Do not grant global privileges or SHOW DATABASES. Limit connections to 2.
+	return fmt.Sprintf(
+		"CREATE USER IF NOT EXISTS '%s'@'localhost' IDENTIFIED BY '%s' WITH MAX_USER_CONNECTIONS 2; "+
+			"GRANT ALL PRIVILEGES ON `%s\\_%%`.* TO '%s'@'localhost'; "+
+			"FLUSH PRIVILEGES;",
+		pmaUser, pmaPass, accountUsername, pmaUser,
+	)
 }
 
 func (a *DbSsoCreateAction) Name() string {
@@ -786,16 +826,29 @@ func (a *DbSsoCreateAction) Execute(ctx context.Context, payload []byte, dryRun 
 		}
 	}
 
-	pmaUser, pmaPass, err := generatePmaSsoCredentials()
-	if err != nil {
-		return &ActionResult{Success: false, Error: err.Error()}, err
-	}
-
 	logs := []string{
 		fmt.Sprintf("creating temporary MariaDB SSO user for account '%s'", p.AccountUsername),
 	}
 
-	if dryRun || runtime.GOOS != "linux" {
+	// Verify the hosting account exists on this node before provisioning DB access.
+	if a.accountExistsFn != nil {
+		if err := a.accountExistsFn(p.AccountUsername); err != nil {
+			logs = append(logs, fmt.Sprintf("account verification failed: %v", err))
+			return &ActionResult{Success: false, Error: err.Error(), Logs: logs}, err
+		}
+	} else if !dryRun && runtime.GOOS == "linux" {
+		if err := defaultAccountExistsOnNode(p.AccountUsername); err != nil {
+			logs = append(logs, fmt.Sprintf("account verification failed: %v", err))
+			return &ActionResult{Success: false, Error: err.Error(), Logs: logs}, err
+		}
+	}
+
+	pmaUser, pmaPass, err := generatePmaSsoCredentials()
+	if err != nil {
+		return &ActionResult{Success: false, Error: err.Error(), Logs: logs}, err
+	}
+
+	if dryRun || (a.sqlRunner == nil && runtime.GOOS != "linux") {
 		logs = append(logs, fmt.Sprintf("granted ALL on `%s\\_%%`.* to '%s'@'localhost' (simulated)", p.AccountUsername, pmaUser))
 		return &ActionResult{
 			Success: true,
@@ -809,16 +862,13 @@ func (a *DbSsoCreateAction) Execute(ctx context.Context, payload []byte, dryRun 
 		}, nil
 	}
 
-	// Strictly grant only on the account's database prefix pattern <account>\_%
-	// Do not grant global privileges or SHOW DATABASES. Limit connections to 2.
-	sql := fmt.Sprintf(
-		"CREATE USER IF NOT EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; "+
-			"GRANT ALL ON `%s\\_%%`.* TO '%s'@'localhost' WITH MAX_USER_CONNECTIONS 2; "+
-			"FLUSH PRIVILEGES;",
-		pmaUser, pmaPass, p.AccountUsername, pmaUser,
-	)
+	sql := buildPmaSsoGrantSql(p.AccountUsername, pmaUser, pmaPass)
+	runner := runMariaDbSql
+	if a.sqlRunner != nil {
+		runner = a.sqlRunner
+	}
 
-	if _, err := runMariaDbSql(ctx, sql, false); err != nil {
+	if _, err := runner(ctx, sql, false); err != nil {
 		return &ActionResult{Success: false, Error: err.Error(), Logs: logs}, err
 	}
 

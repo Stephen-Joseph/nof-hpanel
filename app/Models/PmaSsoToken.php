@@ -27,6 +27,7 @@ class PmaSsoToken extends Model
      */
     protected $fillable = [
         'account_id',
+        'server_id',
         'user_id',
         'token_hash',
         'target_db',
@@ -82,4 +83,3 @@ class PmaSsoToken extends Model
         $this->update(['used_at' => now()]);
     }
 }
-

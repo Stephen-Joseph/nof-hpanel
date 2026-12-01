@@ -24,6 +24,7 @@ type SslIssuePayload struct {
 	AltNames     []string `json:"alt_names,omitempty"`
 	AgreeTOS     bool     `json:"agree_tos,omitempty"`
 	Username     string   `json:"username,omitempty"`
+	DocumentRoot string   `json:"document_root,omitempty"`
 	AppProfile   string   `json:"app_profile,omitempty"`
 	PHPVersion   string   `json:"php_version,omitempty"`
 	ForceHTTPS   bool     `json:"force_https,omitempty"`
@@ -73,18 +74,24 @@ func (d *DefaultDnsLookup) LookupIP(host string) ([]net.IP, error) {
 type SslIssueAction struct {
 	httpGetter        HttpGetter
 	dnsLookup         DnsLookup
+	executor          commandExecutor
 	vhostAvailableDir string
 	vhostEnabledDir   string
 	acmeBaseDir       string
+	homeBaseDir       string
+	fs                actionFS
 }
 
 func NewSslIssueAction() *SslIssueAction {
 	return &SslIssueAction{
 		httpGetter:        &DefaultHttpGetter{},
 		dnsLookup:         &DefaultDnsLookup{},
+		executor:          osCommandExecutor{},
 		vhostAvailableDir: "/etc/nginx/sites-available",
 		vhostEnabledDir:   "/etc/nginx/sites-enabled",
 		acmeBaseDir:       "/var/www/_acme",
+		homeBaseDir:       "/home",
+		fs:                osActionFS{},
 	}
 }
 
@@ -92,10 +99,28 @@ func NewSslIssueActionForTest(httpGetter HttpGetter, dnsLookup DnsLookup, availD
 	return &SslIssueAction{
 		httpGetter:        httpGetter,
 		dnsLookup:         dnsLookup,
+		executor:          osCommandExecutor{},
 		vhostAvailableDir: availDir,
 		vhostEnabledDir:   enabledDir,
 		acmeBaseDir:       acmeDir,
+		homeBaseDir:       filepath.Join(filepath.Dir(availDir), "home"),
+		fs:                newTestTrackedFS(),
 	}
+}
+
+func (a *SslIssueAction) WithExecutor(exec commandExecutor) *SslIssueAction {
+	a.executor = exec
+	return a
+}
+
+func (a *SslIssueAction) WithFS(fs actionFS) *SslIssueAction {
+	a.fs = fs
+	return a
+}
+
+func (a *SslIssueAction) WithHomeBaseDir(dir string) *SslIssueAction {
+	a.homeBaseDir = dir
+	return a
 }
 
 func (a *SslIssueAction) Name() string {
@@ -118,6 +143,22 @@ func (a *SslIssueAction) Validate(payload []byte) error {
 	}
 	if err := ValidateEmail(p.Email); err != nil {
 		return err
+	}
+	if p.Username != "" {
+		if err := ValidateLinuxUsername(p.Username); err != nil {
+			return err
+		}
+		if p.DocumentRoot != "" {
+			if err := ValidateDocumentRoot(p.Username, p.DocumentRoot); err != nil {
+				return err
+			}
+		}
+	} else if p.DocumentRoot != "" {
+		trimmedRoot := strings.TrimSpace(p.DocumentRoot)
+		cleanRoot := filepath.ToSlash(filepath.Clean(trimmedRoot))
+		if strings.ContainsAny(trimmedRoot, ";{}\n\r\x00") || strings.Contains(trimmedRoot, "..") || !strings.HasPrefix(cleanRoot, "/home/") {
+			return fmt.Errorf("document_root '%s' must reside strictly within /home/<user>", p.DocumentRoot)
+		}
 	}
 
 	return nil
@@ -229,19 +270,40 @@ func (a *SslIssueAction) Execute(ctx context.Context, payload []byte, dryRun boo
 		}, nil
 	}
 
+	execToUse := a.executor
+	if execToUse == nil {
+		execToUse = osCommandExecutor{}
+	}
+	fsToUse := a.fs
+	if fsToUse == nil {
+		fsToUse = osActionFS{}
+	}
+	homeBaseDir := a.homeBaseDir
+	if homeBaseDir == "" {
+		homeBaseDir = "/home"
+	}
+
 	// 1. Preflight a: Ensure vhost exists, is enabled and nginx -t passes
 	vhostAvail := filepath.Join(a.vhostAvailableDir, fmt.Sprintf("%s.conf", p.Domain))
 	if _, err := os.Stat(vhostAvail); os.IsNotExist(err) {
 		errStr := fmt.Sprintf("vhost configuration does not exist for %s", p.Domain)
-		return &ActionResult{Success: false, Error: errStr, Logs: logs}, fmt.Errorf(errStr)
+		return &ActionResult{Success: false, Error: errStr, Logs: logs}, fmt.Errorf("%s", errStr)
 	}
 
-	if _, err := exec.LookPath("nginx"); err == nil {
-		cmdTest := exec.CommandContext(ctx, "nginx", "-t")
-		if out, err := cmdTest.CombinedOutput(); err != nil {
-			errStr := fmt.Sprintf("nginx -t preflight failed: %s", strings.TrimSpace(string(out)))
-			return &ActionResult{Success: false, Error: errStr, Logs: logs}, fmt.Errorf(errStr)
+	preflightUser := strings.TrimSpace(p.Username)
+	if preflightUser == "" {
+		if vhostBytes, readErr := os.ReadFile(vhostAvail); readErr == nil {
+			preflightUser = detectAccountUsernameFromVhost(string(vhostBytes))
 		}
+	}
+	var preflightAllowedUsers []string
+	if preflightUser != "" {
+		preflightAllowedUsers = []string{preflightUser}
+	}
+
+	if out, err := runNginxTestWithLogRecovery(ctx, execToUse, fsToUse, homeBaseDir, preflightAllowedUsers); err != nil {
+		errStr := fmt.Sprintf("nginx -t preflight failed: %s", strings.TrimSpace(string(out)))
+		return &ActionResult{Success: false, Error: errStr, Logs: logs}, fmt.Errorf("%s", errStr)
 	}
 
 	// Ensure /var/www/_acme/.well-known/acme-challenge exists with 0755
@@ -440,55 +502,9 @@ func (a *SslIssueAction) Execute(ctx context.Context, payload []byte, dryRun boo
 	}
 
 	// 7. Render HTTPS server block from template, test with nginx -t, reload, and rollback on failure
-	existingBytes, readErr := os.ReadFile(vhostAvail)
-	if readErr == nil {
-		existingCustom := ""
-		if extracted, ok := ExtractCustomBlock(string(existingBytes)); ok {
-			existingCustom = extracted
-		}
-
-		vhostData := VhostTemplateData{
-			Username:     p.Username,
-			Domain:       p.Domain,
-			DocumentRoot: fmt.Sprintf("/home/%s/public_html", p.Username),
-			AppProfile:   p.AppProfile,
-			PHPVersion:   p.PHPVersion,
-			ForceHTTPS:   p.ForceHTTPS,
-			SSLEnabled:   true,
-			SSLCertPath:  certPath,
-			SSLKeyPath:   keyPath,
-			WwwRedirect:  p.WwwRedirect,
-			CustomBlock:  existingCustom,
-		}
-
-		newConfig, renderErr := RenderVhostConfig(vhostData)
-		if renderErr == nil {
-			backupVhost := vhostAvail + ".bak"
-			_ = copyFile(vhostAvail, backupVhost)
-
-			if commitErr := os.WriteFile(vhostAvail, []byte(newConfig), 0640); commitErr == nil {
-				testPassed := true
-				if _, err := exec.LookPath("nginx"); err == nil {
-					cmdTest := exec.CommandContext(ctx, "nginx", "-t")
-					if _, err := cmdTest.CombinedOutput(); err != nil {
-						testPassed = false
-					}
-				}
-
-				if testPassed {
-					if _, err := exec.LookPath("systemctl"); err == nil {
-						_ = exec.CommandContext(ctx, "systemctl", "reload", "nginx").Run()
-					}
-					_ = os.Remove(backupVhost)
-					logs = append(logs, "Nginx HTTPS configuration rendered and reloaded successfully")
-				} else {
-					// Rollback
-					_ = copyFile(backupVhost, vhostAvail)
-					_ = os.Remove(backupVhost)
-					logs = append(logs, "Nginx syntax test failed after HTTPS configuration, rolled back to HTTP backup")
-				}
-			}
-		}
+	logs, err = a.applyHttpsVhost(ctx, p, vhostAvail, certPath, keyPath, logs)
+	if err != nil {
+		return &ActionResult{Success: false, Error: err.Error(), Logs: logs}, err
 	}
 
 	logs = append(logs, fmt.Sprintf("certificate successfully issued, expires on %s (%d days remaining)", parsed.ValidTo.Format("2006-01-02"), parsed.DaysRemaining))
@@ -508,4 +524,102 @@ func (a *SslIssueAction) Execute(ctx context.Context, payload []byte, dryRun boo
 		},
 		Logs: logs,
 	}, nil
+}
+
+func (a *SslIssueAction) applyHttpsVhost(ctx context.Context, p SslIssuePayload, vhostAvail, certPath, keyPath string, logs []string) ([]string, error) {
+	existingBytes, readErr := os.ReadFile(vhostAvail)
+	if readErr != nil {
+		return logs, nil
+	}
+
+	existingCustom := ""
+	if extracted, ok := ExtractCustomBlock(string(existingBytes)); ok {
+		existingCustom = extracted
+	}
+
+	execToUse := a.executor
+	if execToUse == nil {
+		execToUse = osCommandExecutor{}
+	}
+	fsToUse := a.fs
+	if fsToUse == nil {
+		fsToUse = osActionFS{}
+	}
+	homeBaseDir := a.homeBaseDir
+	if homeBaseDir == "" {
+		homeBaseDir = "/home"
+	}
+
+	username := strings.TrimSpace(p.Username)
+	if username == "" {
+		username = detectAccountUsernameFromVhost(string(existingBytes))
+	}
+
+	var allowedUsers []string
+	if username != "" {
+		allowedUsers = []string{username}
+		if err := ensureAccountLogsInBase(ctx, nil, fsToUse, homeBaseDir, username); err != nil {
+			errStr := err.Error()
+			logs = append(logs, errStr)
+			return logs, err
+		}
+	}
+
+	docRoot := strings.TrimSpace(p.DocumentRoot)
+	if docRoot == "" && username != "" {
+		docRoot = fmt.Sprintf("/home/%s/public_html", username)
+	}
+
+	vhostData := VhostTemplateData{
+		Username:     username,
+		Domain:       p.Domain,
+		DocumentRoot: docRoot,
+		AppProfile:   p.AppProfile,
+		PHPVersion:   p.PHPVersion,
+		ForceHTTPS:   p.ForceHTTPS,
+		SSLEnabled:   true,
+		SSLCertPath:  certPath,
+		SSLKeyPath:   keyPath,
+		WwwRedirect:  p.WwwRedirect,
+		CustomBlock:  existingCustom,
+	}
+
+	newConfig, renderErr := RenderVhostConfig(vhostData)
+	if renderErr != nil {
+		return logs, fmt.Errorf("rendering HTTPS vhost config for %s: %w", p.Domain, renderErr)
+	}
+
+	backupVhost := vhostAvail + ".bak"
+	_ = copyFile(vhostAvail, backupVhost)
+	defer os.Remove(backupVhost)
+
+	tempFile, tempErr := CreateConfigTemp(vhostAvail, []byte(newConfig), 0640)
+	if tempErr != nil {
+		return logs, nil
+	}
+	defer os.Remove(tempFile)
+
+	if commitErr := CommitConfigFile(tempFile, vhostAvail, 0640); commitErr != nil {
+		return logs, nil
+	}
+
+	if _, testErr := runNginxTestWithLogRecovery(ctx, execToUse, fsToUse, homeBaseDir, allowedUsers); testErr == nil {
+		if _, lookErr := execToUse.LookPath("systemctl"); lookErr == nil {
+			_ = execToUse.Run(ctx, "systemctl", "reload", "nginx")
+		}
+		logs = append(logs, "Nginx HTTPS configuration rendered and reloaded successfully")
+	} else {
+		// Rollback
+		if prevData, rErr := os.ReadFile(backupVhost); rErr == nil {
+			if rbTmp, tErr := CreateConfigTemp(vhostAvail, prevData, 0640); tErr == nil {
+				_ = CommitConfigFile(rbTmp, vhostAvail, 0640)
+				_ = os.Remove(rbTmp)
+			} else {
+				_ = copyFile(backupVhost, vhostAvail)
+			}
+		}
+		logs = append(logs, "Nginx syntax test failed after HTTPS configuration, rolled back to HTTP backup")
+	}
+
+	return logs, nil
 }

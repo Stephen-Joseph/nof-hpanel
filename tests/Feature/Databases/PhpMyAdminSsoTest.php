@@ -1,6 +1,8 @@
 <?php
 
 use App\Enums\ServerStatus;
+use App\Jobs\PrunePmaSsoSessionsJob;
+use App\Livewire\Databases\DatabaseManager;
 use App\Models\Account;
 use App\Models\Database;
 use App\Models\Package;
@@ -10,14 +12,17 @@ use App\Models\Server;
 use App\Models\User;
 use App\Services\AgentClient;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
-use Mockery;
+use Livewire\Livewire;
 
 beforeEach(function () {
     $this->server = Server::factory()->create([
+        'name' => 'Node One',
         'status' => ServerStatus::ACTIVE,
         'hostname' => 'node1.example.com',
         'private_ip' => '10.0.0.10',
+        'pma_url' => 'https://pma.nexorafox.in',
     ]);
 
     $this->package = Package::factory()->create([
@@ -59,34 +64,99 @@ beforeEach(function () {
 
     $this->sharedSecret = 'test-secret-key-12345678901234567890';
     Config::set('hpanel.pma_shared_secret', $this->sharedSecret);
-    Config::set('hpanel.pma_url', 'https://pma.nexorafox.in');
 });
 
-test('customer can launch PMA SSO and receives redirect with token', function () {
+function pmaRedeemHeaders(string $token, int|string $nodeId, string $secret, ?int $timestamp = null): array
+{
+    $ts = (string) ($timestamp ?? time());
+
+    return [
+        'X-PMA-Timestamp' => $ts,
+        'X-PMA-Signature' => hash_hmac('sha256', "{$ts}.{$token}.{$nodeId}", $secret),
+    ];
+}
+
+test('customer can launch PMA SSO on configured node and receives node-bound token redirect', function () {
+    $node2 = Server::factory()->create([
+        'name' => 'Node Two',
+        'status' => ServerStatus::ACTIVE,
+        'hostname' => 'node2.example.com',
+        'private_ip' => '10.0.0.12',
+        'pma_url' => 'https://pma2.example.com',
+    ]);
+
+    $node2Account = Account::factory()->create([
+        'user_id' => $this->customer1->id,
+        'server_id' => $node2->id,
+        'package_id' => $this->package->id,
+        'linux_username' => 'alicenode2',
+        'primary_domain' => 'alicenode2.com',
+    ]);
+
+    Database::create([
+        'account_id' => $node2Account->id,
+        'name' => 'alicenode2_db',
+        'charset' => 'utf8mb4',
+        'collation' => 'utf8mb4_unicode_ci',
+    ]);
+
     $response = $this->actingAs($this->customer1)
         ->get(route('accounts.databases.pma_sso', [
-            'account' => $this->account1,
-            'db' => 'alicecorp_wp',
+            'account' => $node2Account,
+            'db' => 'alicenode2_db',
         ]));
 
     $response->assertRedirect();
     $targetUrl = $response->headers->get('Location');
-    $this->assertStringStartsWith('https://pma.nexorafox.in/signon.php?token=', $targetUrl);
+    expect($targetUrl)->toStartWith('https://pma2.example.com/signon.php?token=');
 
-    // Extract token from redirect URL
     $parts = parse_url($targetUrl);
-    parse_str($parts['query'], $query);
+    parse_str($parts['query'] ?? '', $query);
     $rawToken = $query['token'] ?? '';
 
-    $this->assertEquals(64, strlen($rawToken));
+    expect(strlen($rawToken))->toBe(64);
 
-    // Verify token was stored hashed (sha256) in database
-    $tokenRecord = PmaSsoToken::where('account_id', $this->account1->id)->latest()->first();
-    $this->assertNotNull($tokenRecord);
-    $this->assertEquals(hash('sha256', $rawToken), $tokenRecord->token_hash);
-    $this->assertEquals('alicecorp_wp', $tokenRecord->target_db);
-    $this->assertNull($tokenRecord->used_at);
-    $this->assertTrue($tokenRecord->isValid());
+    $tokenRecord = PmaSsoToken::where('account_id', $node2Account->id)->latest()->first();
+    expect($tokenRecord)->not->toBeNull()
+        ->and($tokenRecord->server_id)->toBe($node2->id)
+        ->and($tokenRecord->user_id)->toBe($this->customer1->id)
+        ->and($tokenRecord->token_hash)->toBe(hash('sha256', $rawToken))
+        ->and($tokenRecord->target_db)->toBe('alicenode2_db')
+        ->and($tokenRecord->used_at)->toBeNull()
+        ->and($tokenRecord->isValid())->toBeTrue();
+});
+
+test('launch without server pma_url shows setup message and never derives URL from hostname', function () {
+    $nodeWithoutPma = Server::factory()->create([
+        'name' => 'FRA Edge 3',
+        'status' => ServerStatus::ACTIVE,
+        'hostname' => 'fra3.example.com',
+        'private_ip' => '10.0.0.13',
+        'pma_url' => null,
+    ]);
+
+    $accountNoPma = Account::factory()->create([
+        'user_id' => $this->customer1->id,
+        'server_id' => $nodeWithoutPma->id,
+        'package_id' => $this->package->id,
+        'linux_username' => 'franode',
+        'primary_domain' => 'franode.com',
+    ]);
+
+    $response = $this->actingAs($this->customer1)
+        ->get(route('accounts.databases.pma_sso', ['account' => $accountNoPma]));
+
+    $response->assertRedirect(route('accounts.databases', $accountNoPma))
+        ->assertSessionHas('error', 'phpMyAdmin is not set up on FRA Edge 3');
+
+    expect($response->headers->get('Location'))->not->toContain('pma.fra3.example.com');
+    expect(PmaSsoToken::where('account_id', $accountNoPma->id)->count())->toBe(0);
+
+    Livewire::actingAs($this->customer1)
+        ->test(DatabaseManager::class, ['account' => $accountNoPma])
+        ->call('openPhpMyAdmin')
+        ->assertSee('phpMyAdmin is not set up on FRA Edge 3')
+        ->assertNoRedirect();
 });
 
 test('cross-tenant access is denied for launching PMA SSO', function () {
@@ -104,20 +174,20 @@ test('cross-tenant access is denied for launching PMA SSO', function () {
         ->assertForbidden();
 });
 
-test('redeem endpoint enforces single-use token', function () {
+test('redeem endpoint accepts remote node HMAC, binds to token server_id, and enforces single-use', function () {
     $rawToken = bin2hex(random_bytes(32));
     $tokenHash = hash('sha256', $rawToken);
 
     $tokenRecord = PmaSsoToken::create([
         'account_id' => $this->account1->id,
+        'server_id' => $this->server->id,
         'user_id' => $this->customer1->id,
         'token_hash' => $tokenHash,
         'target_db' => 'alicecorp_wp',
-        'ip_address' => '127.0.0.1',
+        'ip_address' => '198.51.100.10',
         'expires_at' => now()->addSeconds(60),
     ]);
 
-    // Mock AgentClient
     $mockClient = Mockery::mock(AgentClient::class);
     $mockClient->shouldReceive('execute')
         ->once()
@@ -138,16 +208,14 @@ test('redeem endpoint enforces single-use token', function () {
         ]);
     $this->app->instance(AgentClient::class, $mockClient);
 
-    $timestamp = time();
-    $signature = hash_hmac('sha256', $timestamp.'.'.$rawToken, $this->sharedSecret);
+    // Non-loopback remote node IP is permitted when HMAC signature & node_id are valid
+    $headers = pmaRedeemHeaders($rawToken, $this->server->id, $this->sharedSecret);
 
-    // 1. First redemption succeeds
-    $response = $this->withHeaders([
-        'X-Timestamp' => $timestamp,
-        'X-Signature' => $signature,
-    ])->postJson('/internal/pma/redeem', [
-        'token' => $rawToken,
-    ], ['REMOTE_ADDR' => '127.0.0.1']);
+    $response = $this->withHeaders($headers)
+        ->postJson('/internal/pma/redeem', [
+            'token' => $rawToken,
+            'node_id' => $this->server->id,
+        ], ['REMOTE_ADDR' => '203.0.113.50']);
 
     $response->assertOk()
         ->assertJson([
@@ -157,131 +225,227 @@ test('redeem endpoint enforces single-use token', function () {
         ]);
 
     $tokenRecord->refresh();
-    $this->assertNotNull($tokenRecord->used_at);
-    $this->assertFalse($tokenRecord->isValid());
+    expect($tokenRecord->used_at)->not->toBeNull()
+        ->and($tokenRecord->isValid())->toBeFalse();
 
-    // 2. Second redemption fails with 403 Forbidden
-    $secondResponse = $this->withHeaders([
-        'X-Timestamp' => $timestamp,
-        'X-Signature' => $signature,
-    ])->postJson('/internal/pma/redeem', [
-        'token' => $rawToken,
-    ], ['REMOTE_ADDR' => '127.0.0.1']);
+    $session = PmaSsoSession::where('account_id', $this->account1->id)->latest()->first();
+    expect($session)->not->toBeNull()
+        ->and($session->server_id)->toBe($this->server->id);
 
-    $secondResponse->assertForbidden();
+    // Replay with the exact same token returns generic 403
+    $secondResponse = $this->withHeaders($headers)
+        ->postJson('/internal/pma/redeem', [
+            'token' => $rawToken,
+            'node_id' => $this->server->id,
+        ], ['REMOTE_ADDR' => '203.0.113.50']);
+
+    $secondResponse->assertForbidden()
+        ->assertExactJson(['message' => 'Forbidden']);
 });
 
-test('redeem endpoint rejects expired tokens', function () {
-    $rawToken = bin2hex(random_bytes(32));
-    $tokenHash = hash('sha256', $rawToken);
-
-    PmaSsoToken::create([
-        'account_id' => $this->account1->id,
-        'user_id' => $this->customer1->id,
-        'token_hash' => $tokenHash,
-        'target_db' => 'alicecorp_wp',
-        'ip_address' => '127.0.0.1',
-        'expires_at' => now()->subSeconds(10), // expired
+test('token created for node 1 is rejected when redeemed with node_id 4', function () {
+    $node4 = Server::factory()->create([
+        'id' => 4,
+        'name' => 'Node Four',
+        'status' => ServerStatus::ACTIVE,
+        'hostname' => 'node4.example.com',
+        'private_ip' => '10.0.0.14',
+        'pma_url' => 'https://pma4.example.com',
     ]);
 
-    $timestamp = time();
-    $signature = hash_hmac('sha256', $timestamp.'.'.$rawToken, $this->sharedSecret);
+    $rawToken = bin2hex(random_bytes(32));
+    $tokenRecord = PmaSsoToken::create([
+        'account_id' => $this->account1->id,
+        'server_id' => $this->server->id,
+        'user_id' => $this->customer1->id,
+        'token_hash' => hash('sha256', $rawToken),
+        'target_db' => 'alicecorp_wp',
+        'ip_address' => '198.51.100.10',
+        'expires_at' => now()->addSeconds(60),
+    ]);
 
-    $this->withHeaders([
-        'X-Timestamp' => $timestamp,
-        'X-Signature' => $signature,
-    ])->postJson('/internal/pma/redeem', [
-        'token' => $rawToken,
-    ], ['REMOTE_ADDR' => '127.0.0.1'])
-        ->assertForbidden();
+    $mockClient = Mockery::mock(AgentClient::class);
+    $mockClient->shouldNotReceive('execute');
+    $this->app->instance(AgentClient::class, $mockClient);
+
+    // Valid signature signed by Node 4 presenting Node 1's token -> MUST fail 403 generically
+    $headers = pmaRedeemHeaders($rawToken, $node4->id, $this->sharedSecret);
+
+    $response = $this->withHeaders($headers)
+        ->postJson('/internal/pma/redeem', [
+            'token' => $rawToken,
+            'node_id' => $node4->id,
+        ], ['REMOTE_ADDR' => '203.0.113.44']);
+
+    $response->assertForbidden()
+        ->assertExactJson(['message' => 'Forbidden']);
+
+    $tokenRecord->refresh();
+    expect($tokenRecord->used_at)->toBeNull();
 });
 
-test('redeem endpoint rejects requests from non-loopback IP', function () {
+test('redeem endpoint rejects expired tokens with generic 403', function () {
     $rawToken = bin2hex(random_bytes(32));
-    $timestamp = time();
-    $signature = hash_hmac('sha256', $timestamp.'.'.$rawToken, $this->sharedSecret);
-
-    // Call from external IP
-    $this->withHeaders([
-        'X-Timestamp' => $timestamp,
-        'X-Signature' => $signature,
-    ])->postJson('/internal/pma/redeem', [
-        'token' => $rawToken,
-    ], ['REMOTE_ADDR' => '203.0.113.50'])
-        ->assertForbidden();
-});
-
-test('redeem endpoint rejects invalid HMAC signature or expired timestamp skew', function () {
-    $rawToken = bin2hex(random_bytes(32));
-    $tokenHash = hash('sha256', $rawToken);
 
     PmaSsoToken::create([
         'account_id' => $this->account1->id,
+        'server_id' => $this->server->id,
         'user_id' => $this->customer1->id,
-        'token_hash' => $tokenHash,
+        'token_hash' => hash('sha256', $rawToken),
+        'target_db' => 'alicecorp_wp',
+        'ip_address' => '127.0.0.1',
+        'expires_at' => now()->subSeconds(10),
+    ]);
+
+    $headers = pmaRedeemHeaders($rawToken, $this->server->id, $this->sharedSecret);
+
+    $this->withHeaders($headers)
+        ->postJson('/internal/pma/redeem', [
+            'token' => $rawToken,
+            'node_id' => $this->server->id,
+        ], ['REMOTE_ADDR' => '203.0.113.50'])
+        ->assertForbidden()
+        ->assertExactJson(['message' => 'Forbidden']);
+});
+
+test('redeem endpoint rejects wrong signature, legacy header mismatch, or >60s skew with generic 403', function () {
+    $rawToken = bin2hex(random_bytes(32));
+
+    PmaSsoToken::create([
+        'account_id' => $this->account1->id,
+        'server_id' => $this->server->id,
+        'user_id' => $this->customer1->id,
+        'token_hash' => hash('sha256', $rawToken),
         'target_db' => 'alicecorp_wp',
         'ip_address' => '127.0.0.1',
         'expires_at' => now()->addSeconds(60),
     ]);
 
-    // 1. Wrong signature
+    // 1. Wrong X-PMA-Signature
     $this->withHeaders([
-        'X-Timestamp' => time(),
-        'X-Signature' => 'invalid-hmac-signature-abcdef',
+        'X-PMA-Timestamp' => (string) time(),
+        'X-PMA-Signature' => 'invalid-hmac-signature-abcdef',
     ])->postJson('/internal/pma/redeem', [
         'token' => $rawToken,
-    ], ['REMOTE_ADDR' => '127.0.0.1'])
-        ->assertForbidden();
+        'node_id' => $this->server->id,
+    ], ['REMOTE_ADDR' => '203.0.113.50'])
+        ->assertForbidden()
+        ->assertExactJson(['message' => 'Forbidden']);
 
-    // 2. Timestamp skew > 30 seconds
-    $oldTimestamp = time() - 45;
-    $sigWithOldTimestamp = hash_hmac('sha256', $oldTimestamp.'.'.$rawToken, $this->sharedSecret);
-
+    // 2. Signature missing node_id in HMAC canonical string
+    $ts = (string) time();
     $this->withHeaders([
-        'X-Timestamp' => $oldTimestamp,
-        'X-Signature' => $sigWithOldTimestamp,
+        'X-PMA-Timestamp' => $ts,
+        'X-PMA-Signature' => hash_hmac('sha256', $ts.'.'.$rawToken, $this->sharedSecret),
     ])->postJson('/internal/pma/redeem', [
         'token' => $rawToken,
-    ], ['REMOTE_ADDR' => '127.0.0.1'])
-        ->assertForbidden();
+        'node_id' => $this->server->id,
+    ], ['REMOTE_ADDR' => '203.0.113.50'])
+        ->assertForbidden()
+        ->assertExactJson(['message' => 'Forbidden']);
+
+    // 3. Timestamp skew > 60 seconds
+    $oldTs = time() - 75;
+    $this->withHeaders(pmaRedeemHeaders($rawToken, $this->server->id, $this->sharedSecret, $oldTs))
+        ->postJson('/internal/pma/redeem', [
+            'token' => $rawToken,
+            'node_id' => $this->server->id,
+        ], ['REMOTE_ADDR' => '203.0.113.50'])
+        ->assertForbidden()
+        ->assertExactJson(['message' => 'Forbidden']);
+});
+
+test('redeem endpoint is rate limited to 30 requests per minute per IP', function () {
+    $rawToken = bin2hex(random_bytes(32));
+
+    for ($i = 0; $i < 30; $i++) {
+        $this->withHeaders([
+            'X-PMA-Timestamp' => (string) time(),
+            'X-PMA-Signature' => 'wrong-signature',
+        ])->postJson('/internal/pma/redeem', [
+            'token' => $rawToken,
+            'node_id' => $this->server->id,
+        ], ['REMOTE_ADDR' => '198.51.100.77'])
+            ->assertForbidden();
+    }
+
+    $this->withHeaders([
+        'X-PMA-Timestamp' => (string) time(),
+        'X-PMA-Signature' => 'wrong-signature',
+    ])->postJson('/internal/pma/redeem', [
+        'token' => $rawToken,
+        'node_id' => $this->server->id,
+    ], ['REMOTE_ADDR' => '198.51.100.77'])
+        ->assertStatus(429);
 });
 
 test('no plaintext passwords or credentials are stored in database', function () {
-    // Assert schema does not contain any password column in pma tables
     $tokenColumns = Schema::getColumnListing('pma_sso_tokens');
-    $this->assertNotContains('password', $tokenColumns);
-    $this->assertNotContains('db_password', $tokenColumns);
+    expect($tokenColumns)->not->toContain('password')
+        ->and($tokenColumns)->not->toContain('db_password')
+        ->and($tokenColumns)->toContain('server_id');
 
     $sessionColumns = Schema::getColumnListing('pma_sso_sessions');
-    $this->assertNotContains('password', $sessionColumns);
-    $this->assertNotContains('db_password', $sessionColumns);
+    expect($sessionColumns)->not->toContain('password')
+        ->and($sessionColumns)->not->toContain('db_password')
+        ->and($sessionColumns)->toContain('server_id');
 
-    // Create session record and assert database content
     $session = PmaSsoSession::create([
         'account_id' => $this->account1->id,
+        'server_id' => $this->server->id,
         'user_id' => $this->customer1->id,
         'db_user' => 'pma_testuser01',
         'target_db' => 'alicecorp_wp',
         'expires_at' => now()->addMinutes(30),
     ]);
 
-    $rawRecord = (array) \Illuminate\Support\Facades\DB::table('pma_sso_sessions')->where('id', $session->id)->first();
+    $rawRecord = (array) DB::table('pma_sso_sessions')->where('id', $session->id)->first();
     foreach ($rawRecord as $col => $val) {
-        $this->assertStringNotContainsString('password', strtolower($col));
+        expect(strtolower($col))->not->toContain('password');
     }
 });
 
-test('PrunePmaSsoSessionsJob revokes expired sessions and updates revoked_at', function () {
+test('PrunePmaSsoSessionsJob drops expired and 30+ minute old sessions across nodes', function () {
+    $node2 = Server::factory()->create([
+        'name' => 'Node Two',
+        'status' => ServerStatus::ACTIVE,
+        'hostname' => 'node2.example.com',
+        'private_ip' => '10.0.0.22',
+        'pma_url' => 'https://pma2.example.com',
+    ]);
+
+    $accountNode2 = Account::factory()->create([
+        'user_id' => $this->customer1->id,
+        'server_id' => $node2->id,
+        'package_id' => $this->package->id,
+        'linux_username' => 'alicetwo',
+        'primary_domain' => 'alicetwo.com',
+    ]);
+
     $expiredSession = PmaSsoSession::create([
         'account_id' => $this->account1->id,
+        'server_id' => $this->server->id,
         'user_id' => $this->customer1->id,
         'db_user' => 'pma_expireduser1',
         'target_db' => 'alicecorp_wp',
         'expires_at' => now()->subMinutes(5),
     ]);
 
+    $staleCreatedSession = PmaSsoSession::create([
+        'account_id' => $accountNode2->id,
+        'server_id' => $node2->id,
+        'user_id' => $this->customer1->id,
+        'db_user' => 'pma_staleuser9',
+        'target_db' => null,
+        'expires_at' => now()->addMinutes(10),
+    ]);
+    DB::table('pma_sso_sessions')
+        ->where('id', $staleCreatedSession->id)
+        ->update(['created_at' => now()->subMinutes(35)]);
+
     $activeSession = PmaSsoSession::create([
         'account_id' => $this->account1->id,
+        'server_id' => $this->server->id,
         'user_id' => $this->customer1->id,
         'db_user' => 'pma_activeuser2',
         'target_db' => 'alicecorp_wp',
@@ -301,13 +465,25 @@ test('PrunePmaSsoSessionsJob revokes expired sessions and updates revoked_at', f
             'data' => ['db_user' => 'pma_expireduser1', 'revoked' => true],
             'logs' => ['revoked temporary MariaDB SSO user'],
         ]);
+
+    $mockClient->shouldReceive('execute')
+        ->once()
+        ->withArgs(function ($server, $action, $payload) use ($node2) {
+            return $server->id === $node2->id
+                && $action === 'db.sso_revoke'
+                && $payload['db_user'] === 'pma_staleuser9';
+        })
+        ->andReturn([
+            'success' => true,
+            'data' => ['db_user' => 'pma_staleuser9', 'revoked' => true],
+            'logs' => ['revoked temporary MariaDB SSO user'],
+        ]);
+
     $this->app->instance(AgentClient::class, $mockClient);
 
-    dispatch_sync(new \App\Jobs\PrunePmaSsoSessionsJob);
+    dispatch_sync(new PrunePmaSsoSessionsJob);
 
-    $expiredSession->refresh();
-    $activeSession->refresh();
-
-    $this->assertNotNull($expiredSession->revoked_at);
-    $this->assertNull($activeSession->revoked_at);
+    expect($expiredSession->fresh()->revoked_at)->not->toBeNull()
+        ->and($staleCreatedSession->fresh()->revoked_at)->not->toBeNull()
+        ->and($activeSession->fresh()->revoked_at)->toBeNull();
 });

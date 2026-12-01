@@ -34,6 +34,8 @@ type VhostWriteAction struct {
 	vhostAvailableDir string
 	vhostEnabledDir   string
 	hpanelCustomDir   string
+	homeBaseDir       string
+	fs                actionFS
 	isLinux           bool
 }
 
@@ -43,6 +45,8 @@ func NewVhostWriteAction() *VhostWriteAction {
 		vhostAvailableDir: "/etc/nginx/sites-available",
 		vhostEnabledDir:   "/etc/nginx/sites-enabled",
 		hpanelCustomDir:   "/etc/nginx/hpanel.d",
+		homeBaseDir:       "/home",
+		fs:                osActionFS{},
 		isLinux:           runtime.GOOS == "linux",
 	}
 }
@@ -57,8 +61,20 @@ func NewVhostWriteActionForTest(executor commandExecutor, vhostAvailableDir, vho
 		vhostAvailableDir: vhostAvailableDir,
 		vhostEnabledDir:   vhostEnabledDir,
 		hpanelCustomDir:   customDir,
+		homeBaseDir:       filepath.Join(filepath.Dir(vhostAvailableDir), "home"),
+		fs:                newTestTrackedFS(),
 		isLinux:           true,
 	}
+}
+
+func (a *VhostWriteAction) WithHomeBaseDir(dir string) *VhostWriteAction {
+	a.homeBaseDir = dir
+	return a
+}
+
+func (a *VhostWriteAction) WithFS(fs actionFS) *VhostWriteAction {
+	a.fs = fs
+	return a
 }
 
 // EnsureDefaultVhost ensures that the default_server catch-all block exists in
@@ -195,12 +211,6 @@ func (a *VhostWriteAction) Execute(ctx context.Context, payload []byte, dryRun b
 		customDir = "/etc/nginx/hpanel.d"
 	}
 	customConfPath := filepath.Join(customDir, fmt.Sprintf("%s.custom.conf", p.Domain))
-	if !dryRun {
-		_ = os.MkdirAll(customDir, 0755)
-		if _, err := os.Stat(customConfPath); os.IsNotExist(err) {
-			_ = os.WriteFile(customConfPath, []byte(fmt.Sprintf("# Custom Nginx configuration for %s\n", p.Domain)), 0644)
-		}
-	}
 
 	availPath := filepath.Join(a.vhostAvailableDir, fmt.Sprintf("%s.conf", p.Domain))
 	existingCustomBlock := ""
@@ -231,16 +241,15 @@ func (a *VhostWriteAction) Execute(ctx context.Context, payload []byte, dryRun b
 		IsLaravelPublicRoot: isLaravelPublicRoot,
 	}
 
-	configContent, err := RenderVhostConfig(vhostData)
-	if err != nil {
-		return &ActionResult{Success: false, Error: err.Error()}, err
-	}
-
 	logs := []string{
 		fmt.Sprintf("rendering Nginx vhost for domain '%s' (profile: %s, php: %s)", p.Domain, p.AppProfile, p.PHPVersion),
 	}
 
 	if dryRun {
+		configContent, err := RenderVhostConfig(vhostData)
+		if err != nil {
+			return &ActionResult{Success: false, Error: err.Error(), Logs: logs}, err
+		}
 		logs = append(logs,
 			fmt.Sprintf("[dry-run] simulated syntax validation for %s", p.Domain),
 			fmt.Sprintf("[dry-run] simulated atomic move to %s/%s.conf", a.vhostAvailableDir, p.Domain),
@@ -257,6 +266,30 @@ func (a *VhostWriteAction) Execute(ctx context.Context, payload []byte, dryRun b
 			},
 			Logs: logs,
 		}, nil
+	}
+
+	homeBaseDir := a.homeBaseDir
+	if homeBaseDir == "" {
+		homeBaseDir = "/home"
+	}
+	fs := a.fs
+	if fs == nil {
+		fs = osActionFS{}
+	}
+
+	if err := ensureAccountLogsInBase(ctx, nil, fs, homeBaseDir, p.Username); err != nil {
+		logs = append(logs, err.Error())
+		return &ActionResult{Success: false, Error: err.Error(), Logs: logs}, err
+	}
+
+	_ = os.MkdirAll(customDir, 0755)
+	if _, err := os.Stat(customConfPath); os.IsNotExist(err) {
+		_ = os.WriteFile(customConfPath, []byte(fmt.Sprintf("# Custom Nginx configuration for %s\n", p.Domain)), 0644)
+	}
+
+	configContent, err := RenderVhostConfig(vhostData)
+	if err != nil {
+		return &ActionResult{Success: false, Error: err.Error(), Logs: logs}, err
 	}
 
 	// Real Linux Nginx deployment
@@ -303,26 +336,23 @@ func (a *VhostWriteAction) Execute(ctx context.Context, payload []byte, dryRun b
 		}
 
 		// Run syntax test with nginx -t ONLY AFTER the file is linked into sites-enabled
-		if _, err := a.executor.LookPath("nginx"); err == nil {
-			out, err := a.executor.CombinedOutput(ctx, "nginx", "-t")
-			if err != nil {
-				// Rollback on syntax test failure
-				logs = append(logs, fmt.Sprintf("nginx -t failed (%v), rolling back...", err))
-				_ = os.Remove(enabledPath)
-				if hadPreviousConfig {
-					_ = CommitConfigFile(backupPath, availPath, 0640)
-					_ = os.Remove(backupPath)
-					// restore old link
-					_ = os.Symlink(availPath, enabledPath)
-				} else {
-					_ = os.Remove(availPath)
-				}
-				return &ActionResult{
-					Success: false,
-					Error:   fmt.Sprintf("nginx syntax test failed: %s", strings.TrimSpace(string(out))),
-					Logs:    logs,
-				}, fmt.Errorf("nginx test failed: %s", string(out))
+		if out, err := runNginxTestWithLogRecovery(ctx, a.executor, fs, homeBaseDir, []string{p.Username}); err != nil {
+			// Rollback on syntax test failure
+			logs = append(logs, fmt.Sprintf("nginx -t failed (%v), rolling back...", err))
+			_ = os.Remove(enabledPath)
+			if hadPreviousConfig {
+				_ = CommitConfigFile(backupPath, availPath, 0640)
+				_ = os.Remove(backupPath)
+				// restore old link
+				_ = os.Symlink(availPath, enabledPath)
+			} else {
+				_ = os.Remove(availPath)
 			}
+			return &ActionResult{
+				Success: false,
+				Error:   fmt.Sprintf("nginx syntax test failed: %s", strings.TrimSpace(string(out))),
+				Logs:    logs,
+			}, fmt.Errorf("nginx test failed: %s", string(out))
 		}
 
 		// Reload Nginx only after syntax test passed with the file linked in sites-enabled

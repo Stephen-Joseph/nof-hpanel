@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -336,6 +337,72 @@ func TestDbSsoCreateAndRevoke(t *testing.T) {
 	resRevoke, err := ssoRevokeAction.Execute(ctx, validRevokePayload, true)
 	if err != nil || !resRevoke.Success {
 		t.Fatalf("sso_revoke execution failed: %v, res: %+v", err, resRevoke)
+	}
+}
+
+func TestDbSsoCreateRejectsMissingAccountAndScopesGrants(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Accounts that do not exist on this node must be rejected before SQL execution
+	sqlCalled := false
+	missingAction := NewDbSsoCreateActionWithDeps(
+		func(username string) error {
+			return fmt.Errorf("user %s does not exist on node", username)
+		},
+		func(ctx context.Context, sqlQuery string, dryRun bool) ([]byte, error) {
+			sqlCalled = true
+			return nil, nil
+		},
+	)
+
+	payload, _ := json.Marshal(DbSsoCreatePayload{
+		AccountUsername: "ghostacct",
+		Database:        "ghostacct_app",
+	})
+	res, err := missingAction.Execute(ctx, payload, false)
+	if err == nil || res.Success {
+		t.Fatalf("expected error for missing account on node, got res=%+v err=%v", res, err)
+	}
+	if sqlCalled {
+		t.Fatal("sqlRunner must not be invoked when account does not exist on node")
+	}
+
+	// 2. Existing account receives least-privilege scoped SQL on <account>\_%.* with MAX_USER_CONNECTIONS 2
+	var capturedSQL string
+	validAction := NewDbSsoCreateActionWithDeps(
+		func(username string) error {
+			if username != "alicecorp" {
+				return fmt.Errorf("unexpected user %s", username)
+			}
+			return nil
+		},
+		func(ctx context.Context, sqlQuery string, dryRun bool) ([]byte, error) {
+			capturedSQL = sqlQuery
+			return []byte("ok"), nil
+		},
+	)
+
+	validPayload, _ := json.Marshal(DbSsoCreatePayload{
+		AccountUsername: "alicecorp",
+		Database:        "alicecorp_shop",
+	})
+	res, err = validAction.Execute(ctx, validPayload, false)
+	if err != nil || !res.Success {
+		t.Fatalf("expected scoped db.sso_create to succeed, got err=%v res=%+v", err, res)
+	}
+
+	dbUser, _ := res.Data["db_user"].(string)
+	if !strings.HasPrefix(dbUser, "pma_") {
+		t.Fatalf("expected pma_ user prefix, got %q", dbUser)
+	}
+	if !strings.Contains(capturedSQL, "WITH MAX_USER_CONNECTIONS 2") {
+		t.Fatalf("expected MAX_USER_CONNECTIONS 2 in SQL, got: %s", capturedSQL)
+	}
+	if !strings.Contains(capturedSQL, "GRANT ALL PRIVILEGES ON `alicecorp\\_%`.* TO '"+dbUser+"'@'localhost'") {
+		t.Fatalf("expected scoped grant on `alicecorp\\_%%`.*, got: %s", capturedSQL)
+	}
+	if strings.Contains(capturedSQL, "*.*") || strings.Contains(strings.ToUpper(capturedSQL), "SHOW DATABASES") {
+		t.Fatalf("security violation: unexpected global privilege in SQL: %s", capturedSQL)
 	}
 }
 

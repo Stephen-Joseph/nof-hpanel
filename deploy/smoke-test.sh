@@ -175,7 +175,46 @@ if [[ "$ACCOUNT_CREATED" -eq 1 ]]; then
     record_result "assert:public_html" "FAIL" "Directory ${HTML_PATH} does not exist"
   fi
 
-  # 4. PHP-FPM pool file present, php-fpm<ver> -t returns ok
+  # 4. logs directory (mode 0750) and access.log / error.log (mode 0640) owned by user
+  LOGS_PATH="/home/${TEST_USER}/logs"
+  LOGS_ERRORS=()
+  LOGS_SPECS=(
+    "${LOGS_PATH}|dir|750"
+    "${LOGS_PATH}/access.log|file|640"
+    "${LOGS_PATH}/error.log|file|640"
+  )
+  for spec in "${LOGS_SPECS[@]}"; do
+    IFS='|' read -r target_path target_type expected_mode <<< "$spec"
+    if [[ "$target_type" == "dir" && ! -d "$target_path" ]]; then
+      LOGS_ERRORS+=("Directory ${target_path} does not exist")
+      continue
+    elif [[ "$target_type" == "file" && ! -f "$target_path" ]]; then
+      LOGS_ERRORS+=("File ${target_path} does not exist")
+      continue
+    fi
+
+    actual_mode=$(stat -c '%a' "$target_path" 2>/dev/null || echo "")
+    actual_owner=$(stat -c '%U:%G' "$target_path" 2>/dev/null || echo "")
+    if [[ ("$actual_mode" != "$expected_mode" && "$actual_mode" != "0${expected_mode}") || "$actual_owner" != "${TEST_USER}:${TEST_USER}" ]]; then
+      LOGS_ERRORS+=("${target_path} mode=${actual_mode} owner=${actual_owner} (expected 0${expected_mode} ${TEST_USER}:${TEST_USER})")
+    fi
+  done
+
+  if [[ "${#LOGS_ERRORS[@]}" -eq 0 ]]; then
+    record_result "assert:account_logs" "PASS" "${LOGS_PATH} (0750) and access.log/error.log (0640) owned by ${TEST_USER}:${TEST_USER}"
+  else
+    LOGS_ERR_MSG=""
+    for err in "${LOGS_ERRORS[@]}"; do
+      if [[ -n "$LOGS_ERR_MSG" ]]; then
+        LOGS_ERR_MSG="${LOGS_ERR_MSG}; ${err}"
+      else
+        LOGS_ERR_MSG="$err"
+      fi
+    done
+    record_result "assert:account_logs" "FAIL" "$LOGS_ERR_MSG"
+  fi
+
+  # 5. PHP-FPM pool file present, php-fpm<ver> -t returns ok
   POOL_PATH="/etc/php/${PHP_VER}/fpm/pool.d/${TEST_USER}.conf"
   if [[ -f "$POOL_PATH" ]]; then
     FPM_BIN=""
@@ -200,7 +239,7 @@ if [[ "$ACCOUNT_CREATED" -eq 1 ]]; then
     record_result "assert:php_fpm_pool" "FAIL" "Pool file ${POOL_PATH} not found"
   fi
 
-  # 5. Nginx vhost enabled, nginx -t returns ok
+  # 6. Nginx vhost enabled, nginx -t returns ok
   VHOST_ENABLED="/etc/nginx/sites-enabled/${TEST_DOMAIN}.conf"
   if [[ -L "$VHOST_ENABLED" || -f "$VHOST_ENABLED" ]]; then
     if nginx -t >/dev/null 2>&1; then
@@ -212,7 +251,7 @@ if [[ "$ACCOUNT_CREATED" -eq 1 ]]; then
     record_result "assert:nginx_vhost" "FAIL" "Nginx vhost ${VHOST_ENABLED} not found"
   fi
 
-  # 6. curl -H "Host: smoketest1.test" http://127.0.0.1/ returns HTTP 200 with default page
+  # 7. curl -H "Host: smoketest1.test" http://127.0.0.1/ returns HTTP 200 with default page
   HTTP_CODE=$(curl -s -o /tmp/smoke_http_body.html -w '%{http_code}' -H "Host: ${TEST_DOMAIN}" http://127.0.0.1/ || true)
   if [[ "$HTTP_CODE" == "200" ]]; then
     record_result "assert:vhost_http_200" "PASS" "GET / with Host ${TEST_DOMAIN} returned HTTP 200"
@@ -220,7 +259,7 @@ if [[ "$ACCOUNT_CREATED" -eq 1 ]]; then
     record_result "assert:vhost_http_200" "FAIL" "GET / returned HTTP ${HTTP_CODE}, expected 200"
   fi
 
-  # 7. curl with unknown Host returns empty reply (444)
+  # 8. curl with unknown Host returns empty reply (444)
   UNKNOWN_HOST="nonexistent-smoke-$(date +%s).invalid"
   set +e
   UNKNOWN_CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${UNKNOWN_HOST}" http://127.0.0.1/)

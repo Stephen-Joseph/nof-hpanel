@@ -86,6 +86,28 @@
             </div>
 
             <div>
+                <div class="flex items-center justify-between gap-2 mb-1.5">
+                    <label class="block text-xs font-medium text-muted">phpMyAdmin URL (Optional)</label>
+                    @if ($pmaTestOk === true)
+                        <x-ui.chip variant="success" size="xs" dot>SSO Endpoint OK (403)</x-ui.chip>
+                    @elseif ($pmaTestOk === false)
+                        <x-ui.chip variant="danger" size="xs" dot>Test Failed</x-ui.chip>
+                    @endif
+                </div>
+                <div class="flex items-center gap-2">
+                    <x-ui.input type="url" wire:model="pma_url" placeholder="https://pma.example.com" class="font-mono flex-1" />
+                    <x-ui.button type="button" wire:click="testPhpMyAdmin" variant="outline" size="sm" class="shrink-0">
+                        Test phpMyAdmin
+                    </x-ui.button>
+                </div>
+                <span class="text-[11px] text-muted mt-1 block">HTTPS host-only URL for this node's isolated phpMyAdmin (no path). Testing requests <code>/signon.php</code> without a token and expects HTTP 403.</span>
+                @if ($pmaTestMessage)
+                    <span class="text-[11px] mt-1 block {{ $pmaTestOk ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500' }}">{{ $pmaTestMessage }}</span>
+                @endif
+                @error('pma_url') <span class="text-xs text-rose-500 block mt-1">{{ $message }}</span> @enderror
+            </div>
+
+            <div>
                 <label class="block text-xs font-medium text-muted mb-1.5">Agent Public Cert SHA-256 Fingerprint</label>
                 <x-ui.input type="text" wire:model="agent_public_cert_fingerprint" placeholder="Optional 64-char hex SHA-256" class="font-mono" />
                 @error('agent_public_cert_fingerprint') <span class="text-xs text-rose-500 block mt-1">{{ $message }}</span> @enderror

@@ -129,6 +129,7 @@ func (p AccountCreatePayload) ServerNames() string {
 
 type AccountCreateAction struct {
 	executor          commandExecutor
+	fs                actionFS
 	homeBaseDir       string
 	tempDir           string
 	phpConfigBaseDir  string
@@ -142,6 +143,7 @@ type AccountCreateAction struct {
 func NewAccountCreateAction() *AccountCreateAction {
 	return &AccountCreateAction{
 		executor:          osCommandExecutor{},
+		fs:                osActionFS{},
 		homeBaseDir:       "/home",
 		tempDir:           "/var/lib/panel-agent/tmp",
 		phpConfigBaseDir:  "/etc/php",
@@ -156,6 +158,7 @@ func NewAccountCreateAction() *AccountCreateAction {
 func NewAccountCreateActionForTest(executor commandExecutor, homeBaseDir, tempDir, phpConfigBaseDir, vhostAvailableDir, vhostEnabledDir, systemdConfigDir string) *AccountCreateAction {
 	return &AccountCreateAction{
 		executor:          executor,
+		fs:                newTestTrackedFS(),
 		homeBaseDir:       homeBaseDir,
 		tempDir:           tempDir,
 		phpConfigBaseDir:  phpConfigBaseDir,
@@ -165,6 +168,18 @@ func NewAccountCreateActionForTest(executor commandExecutor, homeBaseDir, tempDi
 		sshdConfigDir:     filepath.Join(filepath.Dir(tempDir), "etc", "ssh", "sshd_config.d"),
 		isLinux:           true,
 	}
+}
+
+func (a *AccountCreateAction) WithFS(fs actionFS) *AccountCreateAction {
+	a.fs = fs
+	return a
+}
+
+func (a *AccountCreateAction) fileSystem() actionFS {
+	if a.fs == nil {
+		return osActionFS{}
+	}
+	return a.fs
 }
 
 func (a *AccountCreateAction) WithSshdConfigDir(dir string) *AccountCreateAction {
@@ -300,11 +315,11 @@ func (a *AccountCreateAction) Execute(ctx context.Context, payload []byte, dryRu
 	if err := a.ensureDirectories(ctx, p.Username, homeDir); err != nil {
 		return a.stepFailure("directories", err, logs)
 	}
-	logs = append(logs, "verified home directory layout")
 
 	if err := a.ensureDefaultIndex(ctx, p.Username, homeDir, p.PrimaryDomain); err != nil {
 		return a.stepFailure("directories", err, logs)
 	}
+	logs = append(logs, "verified home directory layout")
 
 	quotaSkipped, quotaSkipReason, err := a.applyQuota(ctx, p)
 	if err != nil {
@@ -421,16 +436,18 @@ func (a *AccountCreateAction) ensureUser(ctx context.Context, username, homeDir 
 }
 
 func (a *AccountCreateAction) ensureDirectories(ctx context.Context, username, homeDir string) error {
+	fs := a.fileSystem()
+
 	// 1. Ensure home directory exists, set to 0711, and owned by username:username
-	if err := os.MkdirAll(homeDir, 0711); err != nil {
+	if err := fs.MkdirAll(homeDir, 0711); err != nil {
 		return fmt.Errorf("creating home directory %s: %w", homeDir, err)
 	}
-	if err := os.Chmod(homeDir, 0711); err != nil {
+	if err := fs.Chmod(homeDir, 0711); err != nil {
 		return fmt.Errorf("chmod home directory %s: %w", homeDir, err)
 	}
 	_ = a.executor.Run(ctx, "chmod", "0711", homeDir)
-	if err := a.executor.Run(ctx, "chown", fmt.Sprintf("%s:%s", username, username), homeDir); err != nil {
-		return fmt.Errorf("chown home directory %s: %w", homeDir, err)
+	if err := applyOwnership(ctx, a.executor, fs, username, homeDir); err != nil {
+		return err
 	}
 
 	// 2. Subdirectories:
@@ -451,9 +468,24 @@ func (a *AccountCreateAction) ensureDirectories(ctx context.Context, username, h
 		{".ssh", 0700, 0600},
 	}
 
+	homeBase := a.homeBaseDir
+	cleanHome := filepath.Clean(homeDir)
+	if homeBase == "" || (filepath.Base(cleanHome) == username && filepath.Clean(filepath.Join(homeBase, username)) != cleanHome) {
+		homeBase = filepath.Dir(cleanHome)
+	}
+
 	for _, sub := range subdirs {
 		dirPath := filepath.Join(homeDir, sub.name)
-		if err := os.MkdirAll(dirPath, sub.dirPerm); err != nil {
+		if sub.name == "logs" {
+			if err := ensureAccountLogsInBase(ctx, a.executor, fs, homeBase, username); err != nil {
+				return err
+			}
+			if err := a.enforceSubdirPermissions(ctx, username, dirPath, sub.dirPerm, sub.filePerm); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := fs.MkdirAll(dirPath, sub.dirPerm); err != nil {
 			return fmt.Errorf("creating %s: %w", dirPath, err)
 		}
 		if sub.name == "public_html" {
@@ -467,65 +499,110 @@ func (a *AccountCreateAction) ensureDirectories(ctx context.Context, username, h
 		}
 	}
 
-	return nil
+	return a.verifyDirectories(username, homeDir)
 }
 
 func (a *AccountCreateAction) enforcePublicHtmlPermissions(ctx context.Context, username, publicHtml string) error {
-	return filepath.Walk(publicHtml, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		// Security: do not follow or chmod symlink targets outside public_html
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if info.IsDir() {
-			if err := os.Chmod(path, 0755); err != nil {
-				return fmt.Errorf("chmod %s: %w", path, err)
-			}
-			_ = a.executor.Run(ctx, "chmod", "0755", path)
-		} else {
-			if err := os.Chmod(path, 0644); err != nil {
-				return fmt.Errorf("chmod %s: %w", path, err)
-			}
-			_ = a.executor.Run(ctx, "chmod", "0644", path)
-		}
-		if err := a.executor.Run(ctx, "chown", fmt.Sprintf("%s:%s", username, username), path); err != nil {
-			return fmt.Errorf("chown %s: %w", path, err)
-		}
-		return nil
-	})
+	return a.enforceSubdirPermissions(ctx, username, publicHtml, 0755, 0644)
 }
 
 func (a *AccountCreateAction) enforceSubdirPermissions(ctx context.Context, username, dirPath string, dirPerm, filePerm os.FileMode) error {
-	return filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
+	fs := a.fileSystem()
+	return fs.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
+		// Security: do not follow or chmod symlink targets outside the account directory
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if info.IsDir() {
-			if err := os.Chmod(path, dirPerm); err != nil {
+			if err := fs.Chmod(path, dirPerm); err != nil {
 				return fmt.Errorf("chmod %s: %w", path, err)
 			}
 			_ = a.executor.Run(ctx, "chmod", fmt.Sprintf("%04o", dirPerm), path)
 		} else {
-			if err := os.Chmod(path, filePerm); err != nil {
+			if err := fs.Chmod(path, filePerm); err != nil {
 				return fmt.Errorf("chmod %s: %w", path, err)
 			}
 			_ = a.executor.Run(ctx, "chmod", fmt.Sprintf("%04o", filePerm), path)
 		}
-		if err := a.executor.Run(ctx, "chown", fmt.Sprintf("%s:%s", username, username), path); err != nil {
-			return fmt.Errorf("chown %s: %w", path, err)
+		if err := applyOwnership(ctx, a.executor, fs, username, path); err != nil {
+			return err
 		}
 		return nil
 	})
 }
 
+func (a *AccountCreateAction) verifyDirectories(username, homeDir string) error {
+	fs := a.fileSystem()
+
+	uid, gid, ok, err := fs.LookupUser(username)
+	if err != nil {
+		return fmt.Errorf("looking up user %s for %s: %w", username, homeDir, err)
+	}
+	if !ok {
+		return fmt.Errorf("user %s not found when verifying %s", username, homeDir)
+	}
+
+	verifyPath := func(path string, expectDir bool, expectedMode os.FileMode) error {
+		info, err := fs.Stat(path)
+		if err != nil {
+			return fmt.Errorf("verifying %s: %w", path, err)
+		}
+		if expectDir && !info.IsDir() {
+			return fmt.Errorf("expected directory at %s", path)
+		}
+		if !expectDir && info.IsDir() {
+			return fmt.Errorf("expected file at %s, found directory", path)
+		}
+		if perm := info.Mode().Perm(); perm != expectedMode {
+			return fmt.Errorf("mode mismatch on %s: got %04o, want %04o", path, perm, expectedMode)
+		}
+		fUid, fGid, ownerOk := fs.FileOwner(info)
+		if !ownerOk {
+			if runtime.GOOS == "linux" {
+				return fmt.Errorf("unable to verify owner on %s", path)
+			}
+		} else if fUid != uid || fGid != gid {
+			return fmt.Errorf("owner mismatch on %s: got %d:%d, want %d:%d", path, fUid, fGid, uid, gid)
+		}
+		return nil
+	}
+
+	if err := verifyPath(homeDir, true, 0711); err != nil {
+		return err
+	}
+
+	expectedSubdirs := []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"public_html", 0755},
+		{"logs", 0750},
+		{"tmp", 0750},
+		{"backups", 0750},
+		{".ssh", 0700},
+	}
+	for _, sub := range expectedSubdirs {
+		if err := verifyPath(filepath.Join(homeDir, sub.name), true, sub.mode); err != nil {
+			return err
+		}
+	}
+
+	for _, logFile := range []string{"access.log", "error.log"} {
+		if err := verifyPath(filepath.Join(homeDir, "logs", logFile), false, 0640); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func (a *AccountCreateAction) ensureDefaultIndex(ctx context.Context, username, homeDir, domain string) error {
+	fs := a.fileSystem()
 	indexPath := filepath.Join(homeDir, "public_html", "index.html")
-	if _, err := os.Stat(indexPath); errors.Is(err, os.ErrNotExist) {
+	if _, err := fs.Stat(indexPath); errors.Is(err, os.ErrNotExist) {
 		indexContent := fmt.Sprintf("<!DOCTYPE html><html><head><title>Welcome to %s</title></head><body><h1>Welcome to %s</h1><p>Website is successfully provisioned.</p></body></html>", domain, domain)
 		if err := os.WriteFile(indexPath, []byte(indexContent), 0644); err != nil {
 			return fmt.Errorf("writing %s: %w", indexPath, err)
@@ -534,12 +611,12 @@ func (a *AccountCreateAction) ensureDefaultIndex(ctx context.Context, username, 
 		return fmt.Errorf("checking %s: %w", indexPath, err)
 	}
 
-	if err := os.Chmod(indexPath, 0644); err != nil {
+	if err := fs.Chmod(indexPath, 0644); err != nil {
 		return fmt.Errorf("chmod %s: %w", indexPath, err)
 	}
 	_ = a.executor.Run(ctx, "chmod", "0644", indexPath)
-	if err := a.executor.Run(ctx, "chown", fmt.Sprintf("%s:%s", username, username), indexPath); err != nil {
-		return fmt.Errorf("chown %s: %w", indexPath, err)
+	if err := applyOwnership(ctx, a.executor, fs, username, indexPath); err != nil {
+		return err
 	}
 
 	return nil
@@ -649,15 +726,34 @@ func (a *AccountCreateAction) resolveFpmBinary(version string) (string, error) {
 	return "", fmt.Errorf("php-fpm binary not found for version %s", version)
 }
 
-func (a *AccountCreateAction) deployVhost(ctx context.Context, p AccountCreatePayload) error {
-	// Create the logs directory before writing the nginx vhost
-	logsDir := filepath.Join(a.homeBaseDir, p.Username, "logs")
-	if err := os.MkdirAll(logsDir, 0750); err != nil {
-		return fmt.Errorf("ensuring logs directory before vhost: %w", err)
+type nginxTestExecutor struct {
+	commandExecutor
+}
+
+func (e nginxTestExecutor) LookPath(file string) (string, error) {
+	if e.commandExecutor == nil {
+		return osCommandExecutor{}.LookPath(file)
 	}
-	_ = os.Chmod(logsDir, 0750)
-	_ = a.executor.Run(ctx, "chmod", "0750", logsDir)
-	_ = a.executor.Run(ctx, "chown", fmt.Sprintf("%s:%s", p.Username, p.Username), logsDir)
+	if p, err := e.commandExecutor.LookPath(file); err == nil {
+		return p, nil
+	}
+	// Preserve nginx -t execution for mock executors that mock CombinedOutput("nginx", "-t")
+	// without registering "nginx" in LookPath.
+	if file == "nginx" {
+		switch e.commandExecutor.(type) {
+		case osCommandExecutor, *osCommandExecutor:
+		default:
+			return "/usr/sbin/nginx", nil
+		}
+	}
+	return e.commandExecutor.LookPath(file)
+}
+
+func (a *AccountCreateAction) deployVhost(ctx context.Context, p AccountCreatePayload) error {
+	fs := a.fileSystem()
+	if err := ensureAccountLogsInBase(ctx, a.executor, fs, a.homeBaseDir, p.Username); err != nil {
+		return err
+	}
 
 	if err := os.MkdirAll(a.vhostAvailableDir, 0755); err != nil {
 		return fmt.Errorf("ensuring vhost available dir: %w", err)
@@ -712,7 +808,7 @@ func (a *AccountCreateAction) deployVhost(ctx context.Context, p AccountCreatePa
 		return fmt.Errorf("checking vhost symlink: %w", err)
 	}
 
-	if out, err := a.executor.CombinedOutput(ctx, "nginx", "-t"); err != nil {
+	if out, err := runNginxTestWithLogRecovery(ctx, nginxTestExecutor{a.executor}, fs, a.homeBaseDir, []string{p.Username}); err != nil {
 		return fmt.Errorf("nginx config test failed: %s", strings.TrimSpace(string(out)))
 	}
 	if err := a.executor.Run(ctx, "systemctl", "reload", "nginx"); err != nil {

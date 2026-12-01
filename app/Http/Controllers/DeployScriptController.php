@@ -21,6 +21,14 @@ class DeployScriptController extends Controller
             'type' => 'text/plain; charset=utf-8',
             'dirs' => ['deploy'],
         ],
+        'install-pma.sh' => [
+            'type' => 'text/plain; charset=utf-8',
+            'dirs' => ['deploy'],
+        ],
+        'pma/signon.php' => [
+            'type' => 'text/plain; charset=utf-8',
+            'dirs' => ['deploy'],
+        ],
         'panel-agent-linux-amd64' => [
             'type' => 'application/octet-stream',
             'dirs' => ['public/deploy', 'deploy'],

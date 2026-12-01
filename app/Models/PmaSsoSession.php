@@ -9,6 +9,7 @@ use Illuminate\Support\Carbon;
 /**
  * @property int $id
  * @property int $account_id
+ * @property int|null $server_id
  * @property int $user_id
  * @property string $db_user
  * @property string|null $target_db
@@ -17,6 +18,7 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  * @property-read Account $account
+ * @property-read Server|null $server
  * @property-read User $user
  */
 class PmaSsoSession extends Model
@@ -26,6 +28,7 @@ class PmaSsoSession extends Model
      */
     protected $fillable = [
         'account_id',
+        'server_id',
         'user_id',
         'db_user',
         'target_db',
@@ -55,6 +58,16 @@ class PmaSsoSession extends Model
     }
 
     /**
+     * Node where this temporary MariaDB session lives.
+     *
+     * @return BelongsTo<Server, $this>
+     */
+    public function server(): BelongsTo
+    {
+        return $this->belongsTo(Server::class);
+    }
+
+    /**
      * Authenticated user who initiated the SSO session.
      *
      * @return BelongsTo<User, $this>
@@ -72,4 +85,3 @@ class PmaSsoSession extends Model
         return $this->revoked_at !== null || $this->expires_at->isPast();
     }
 }
-

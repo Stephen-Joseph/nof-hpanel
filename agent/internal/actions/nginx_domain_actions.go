@@ -182,11 +182,44 @@ func validateAdvancedModeContent(content string, username string) error {
 	return nil
 }
 
+func rollbackNginxConfig(availPath, backupPath string, mode os.FileMode) {
+	if backupPath == "" {
+		return
+	}
+	prevData, rErr := os.ReadFile(backupPath)
+	if rErr != nil {
+		return
+	}
+	if rbTmp, tErr := CreateConfigTemp(availPath, prevData, mode); tErr == nil {
+		_ = CommitConfigFile(rbTmp, availPath, mode)
+		_ = os.Remove(rbTmp)
+	}
+}
+
 func applyAndTestNginxDomainConfig(ctx context.Context, executor commandExecutor, availPath string, newContent []byte, backupPath string, isLinux bool) (string, error) {
-	return applyAndTestNginxConfig(ctx, executor, availPath, newContent, backupPath, 0640, isLinux)
+	return applyAndTestNginxConfigWithRecovery(ctx, executor, availPath, newContent, backupPath, 0640, isLinux, osActionFS{}, "/home", nil)
 }
 
 func applyAndTestNginxConfig(ctx context.Context, executor commandExecutor, availPath string, newContent []byte, backupPath string, mode os.FileMode, isLinux bool) (string, error) {
+	return applyAndTestNginxConfigWithRecovery(ctx, executor, availPath, newContent, backupPath, mode, isLinux, osActionFS{}, "/home", nil)
+}
+
+func applyAndTestNginxConfigWithRecovery(
+	ctx context.Context,
+	executor commandExecutor,
+	availPath string,
+	newContent []byte,
+	backupPath string,
+	mode os.FileMode,
+	isLinux bool,
+	fs actionFS,
+	homeBaseDir string,
+	allowedUsers []string,
+) (string, error) {
+	if executor == nil {
+		executor = osCommandExecutor{}
+	}
+
 	tempFile, err := CreateConfigTemp(availPath, newContent, mode)
 	if err != nil {
 		return "", fmt.Errorf("creating temp config: %w", err)
@@ -201,33 +234,16 @@ func applyAndTestNginxConfig(ctx context.Context, executor commandExecutor, avai
 		return "simulated nginx -t: syntax is ok", nil
 	}
 
-	var testOutput string
-	if _, err := executor.LookPath("nginx"); err == nil {
-		out, err := executor.CombinedOutput(ctx, "nginx", "-t")
-		testOutput = strings.TrimSpace(string(out))
-		if err != nil {
-			if backupPath != "" {
-				if prevData, rErr := os.ReadFile(backupPath); rErr == nil {
-					if rbTmp, tErr := CreateConfigTemp(availPath, prevData, mode); tErr == nil {
-						_ = CommitConfigFile(rbTmp, availPath, mode)
-						_ = os.Remove(rbTmp)
-					}
-				}
-			}
-			return testOutput, fmt.Errorf("nginx -t failed: %s", testOutput)
-		}
+	out, err := runNginxTestWithLogRecovery(ctx, executor, fs, homeBaseDir, allowedUsers)
+	testOutput := strings.TrimSpace(string(out))
+	if err != nil {
+		rollbackNginxConfig(availPath, backupPath, mode)
+		return testOutput, fmt.Errorf("nginx -t failed: %s", testOutput)
 	}
 
 	if _, err := executor.LookPath("systemctl"); err == nil {
 		if err := executor.Run(ctx, "systemctl", "reload", "nginx"); err != nil {
-			if backupPath != "" {
-				if prevData, rErr := os.ReadFile(backupPath); rErr == nil {
-					if rbTmp, tErr := CreateConfigTemp(availPath, prevData, mode); tErr == nil {
-						_ = CommitConfigFile(rbTmp, availPath, mode)
-						_ = os.Remove(rbTmp)
-					}
-				}
-			}
+			rollbackNginxConfig(availPath, backupPath, mode)
 			return testOutput, fmt.Errorf("nginx reload failed: %w", err)
 		}
 	}
@@ -345,6 +361,8 @@ type NginxDomainWriteAction struct {
 	executor          commandExecutor
 	vhostAvailableDir string
 	backupDir         string
+	homeBaseDir       string
+	fs                actionFS
 	isLinux           bool
 }
 
@@ -353,6 +371,8 @@ func NewNginxDomainWriteAction() *NginxDomainWriteAction {
 		executor:          osCommandExecutor{},
 		vhostAvailableDir: "/etc/nginx/sites-available",
 		backupDir:         defaultConfigBackupDir,
+		homeBaseDir:       "/home",
+		fs:                osActionFS{},
 		isLinux:           runtime.GOOS == "linux",
 	}
 }
@@ -362,8 +382,20 @@ func NewNginxDomainWriteActionForTest(executor commandExecutor, availDir, backup
 		executor:          executor,
 		vhostAvailableDir: availDir,
 		backupDir:         backupDir,
+		homeBaseDir:       filepath.Join(filepath.Dir(availDir), "home"),
+		fs:                newTestTrackedFS(),
 		isLinux:           true,
 	}
+}
+
+func (a *NginxDomainWriteAction) WithHomeBaseDir(dir string) *NginxDomainWriteAction {
+	a.homeBaseDir = dir
+	return a
+}
+
+func (a *NginxDomainWriteAction) WithFS(fs actionFS) *NginxDomainWriteAction {
+	a.fs = fs
+	return a
 }
 
 func (a *NginxDomainWriteAction) Name() string {
@@ -401,14 +433,44 @@ func (a *NginxDomainWriteAction) Execute(ctx context.Context, payload []byte, dr
 		return &ActionResult{Success: false, Error: err.Error()}, err
 	}
 
+	var existingBytes []byte
+	if !p.AdvancedMode {
+		var err error
+		existingBytes, err = os.ReadFile(availPath)
+		if err != nil {
+			return &ActionResult{Success: false, Error: fmt.Sprintf("reading existing vhost: %v", err)}, err
+		}
+	} else if p.Username == "" {
+		existingBytes, _ = os.ReadFile(availPath)
+	}
+
+	username := strings.TrimSpace(p.Username)
+	if username == "" && len(existingBytes) > 0 {
+		username = detectAccountUsernameFromVhost(string(existingBytes))
+	}
+	if username == "" && p.AdvancedMode {
+		username = detectAccountUsernameFromVhost(p.FullContent)
+	}
+
+	fsToUse := a.fs
+	if fsToUse == nil {
+		fsToUse = osActionFS{}
+	}
+	homeBaseDir := a.homeBaseDir
+	if homeBaseDir == "" {
+		homeBaseDir = "/home"
+	}
+
+	if !dryRun && username != "" {
+		if err := ensureAccountLogsInBase(ctx, nil, fsToUse, homeBaseDir, username); err != nil {
+			return &ActionResult{Success: false, Error: err.Error()}, err
+		}
+	}
+
 	var nextContent string
 	if p.AdvancedMode {
 		nextContent = p.FullContent
 	} else {
-		existingBytes, err := os.ReadFile(availPath)
-		if err != nil {
-			return &ActionResult{Success: false, Error: fmt.Sprintf("reading existing vhost: %v", err)}, err
-		}
 		replaced, err := ReplaceCustomBlock(string(existingBytes), p.CustomBlock)
 		if err != nil {
 			return &ActionResult{Success: false, Error: err.Error()}, err
@@ -437,7 +499,12 @@ func (a *NginxDomainWriteAction) Execute(ctx context.Context, payload []byte, dr
 		backupPath = filepath.Join(a.backupDir, backupID)
 	}
 
-	testOut, err := applyAndTestNginxDomainConfig(ctx, a.executor, availPath, []byte(nextContent), backupPath, a.isLinux)
+	var allowedUsers []string
+	if username != "" {
+		allowedUsers = []string{username}
+	}
+
+	testOut, err := applyAndTestNginxConfigWithRecovery(ctx, a.executor, availPath, []byte(nextContent), backupPath, 0640, a.isLinux, fsToUse, homeBaseDir, allowedUsers)
 	if err != nil {
 		return &ActionResult{
 			Success: false,
@@ -476,6 +543,8 @@ type NginxDomainRestoreAction struct {
 	executor          commandExecutor
 	vhostAvailableDir string
 	backupDir         string
+	homeBaseDir       string
+	fs                actionFS
 	isLinux           bool
 }
 
@@ -484,6 +553,8 @@ func NewNginxDomainRestoreAction() *NginxDomainRestoreAction {
 		executor:          osCommandExecutor{},
 		vhostAvailableDir: "/etc/nginx/sites-available",
 		backupDir:         defaultConfigBackupDir,
+		homeBaseDir:       "/home",
+		fs:                osActionFS{},
 		isLinux:           runtime.GOOS == "linux",
 	}
 }
@@ -493,8 +564,20 @@ func NewNginxDomainRestoreActionForTest(executor commandExecutor, availDir, back
 		executor:          executor,
 		vhostAvailableDir: availDir,
 		backupDir:         backupDir,
+		homeBaseDir:       filepath.Join(filepath.Dir(availDir), "home"),
+		fs:                newTestTrackedFS(),
 		isLinux:           true,
 	}
+}
+
+func (a *NginxDomainRestoreAction) WithHomeBaseDir(dir string) *NginxDomainRestoreAction {
+	a.homeBaseDir = dir
+	return a
+}
+
+func (a *NginxDomainRestoreAction) WithFS(fs actionFS) *NginxDomainRestoreAction {
+	a.fs = fs
+	return a
 }
 
 func (a *NginxDomainRestoreAction) Name() string {
@@ -540,6 +623,24 @@ func (a *NginxDomainRestoreAction) Execute(ctx context.Context, payload []byte, 
 		return &ActionResult{Success: true, Data: map[string]any{"domain": p.Domain, "backup_id": p.BackupID, "dry_run": true}}, nil
 	}
 
+	fsToUse := a.fs
+	if fsToUse == nil {
+		fsToUse = osActionFS{}
+	}
+	homeBaseDir := a.homeBaseDir
+	if homeBaseDir == "" {
+		homeBaseDir = "/home"
+	}
+
+	username := detectAccountUsernameFromVhost(string(restoreBytes))
+	var allowedUsers []string
+	if username != "" {
+		allowedUsers = []string{username}
+		if err := ensureAccountLogsInBase(ctx, nil, fsToUse, homeBaseDir, username); err != nil {
+			return &ActionResult{Success: false, Error: err.Error()}, err
+		}
+	}
+
 	prevBackupID, err := backupDomainConfig(availPath, a.backupDir, p.Domain)
 	if err != nil {
 		return &ActionResult{Success: false, Error: fmt.Sprintf("backing up current config: %v", err)}, err
@@ -549,7 +650,7 @@ func (a *NginxDomainRestoreAction) Execute(ctx context.Context, payload []byte, 
 		prevBackupPath = filepath.Join(a.backupDir, prevBackupID)
 	}
 
-	testOut, err := applyAndTestNginxDomainConfig(ctx, a.executor, availPath, restoreBytes, prevBackupPath, a.isLinux)
+	testOut, err := applyAndTestNginxConfigWithRecovery(ctx, a.executor, availPath, restoreBytes, prevBackupPath, 0640, a.isLinux, fsToUse, homeBaseDir, allowedUsers)
 	if err != nil {
 		return &ActionResult{Success: false, Error: err.Error(), Data: map[string]any{"nginx_test_output": testOut}}, err
 	}
@@ -589,6 +690,8 @@ type NginxDomainResetAction struct {
 	executor          commandExecutor
 	vhostAvailableDir string
 	backupDir         string
+	homeBaseDir       string
+	fs                actionFS
 	isLinux           bool
 }
 
@@ -597,6 +700,8 @@ func NewNginxDomainResetAction() *NginxDomainResetAction {
 		executor:          osCommandExecutor{},
 		vhostAvailableDir: "/etc/nginx/sites-available",
 		backupDir:         defaultConfigBackupDir,
+		homeBaseDir:       "/home",
+		fs:                osActionFS{},
 		isLinux:           runtime.GOOS == "linux",
 	}
 }
@@ -606,8 +711,20 @@ func NewNginxDomainResetActionForTest(executor commandExecutor, availDir, backup
 		executor:          executor,
 		vhostAvailableDir: availDir,
 		backupDir:         backupDir,
+		homeBaseDir:       filepath.Join(filepath.Dir(availDir), "home"),
+		fs:                newTestTrackedFS(),
 		isLinux:           true,
 	}
+}
+
+func (a *NginxDomainResetAction) WithHomeBaseDir(dir string) *NginxDomainResetAction {
+	a.homeBaseDir = dir
+	return a
+}
+
+func (a *NginxDomainResetAction) WithFS(fs actionFS) *NginxDomainResetAction {
+	a.fs = fs
+	return a
 }
 
 func (a *NginxDomainResetAction) Name() string {
@@ -637,6 +754,21 @@ func (a *NginxDomainResetAction) Validate(payload []byte) error {
 func (a *NginxDomainResetAction) Execute(ctx context.Context, payload []byte, dryRun bool) (*ActionResult, error) {
 	var p NginxDomainResetPayload
 	_ = json.Unmarshal(payload, &p)
+
+	fsToUse := a.fs
+	if fsToUse == nil {
+		fsToUse = osActionFS{}
+	}
+	homeBaseDir := a.homeBaseDir
+	if homeBaseDir == "" {
+		homeBaseDir = "/home"
+	}
+
+	if !dryRun {
+		if err := ensureAccountLogsInBase(ctx, nil, fsToUse, homeBaseDir, p.Username); err != nil {
+			return &ActionResult{Success: false, Error: err.Error()}, err
+		}
+	}
 
 	rendered, err := RenderVhostConfig(VhostTemplateData{
 		Username:      p.Username,
@@ -672,7 +804,12 @@ func (a *NginxDomainResetAction) Execute(ctx context.Context, payload []byte, dr
 		backupPath = filepath.Join(a.backupDir, backupID)
 	}
 
-	testOut, err := applyAndTestNginxDomainConfig(ctx, a.executor, availPath, []byte(rendered), backupPath, a.isLinux)
+	var allowedUsers []string
+	if p.Username != "" {
+		allowedUsers = []string{p.Username}
+	}
+
+	testOut, err := applyAndTestNginxConfigWithRecovery(ctx, a.executor, availPath, []byte(rendered), backupPath, 0640, a.isLinux, fsToUse, homeBaseDir, allowedUsers)
 	if err != nil {
 		return &ActionResult{Success: false, Error: err.Error(), Data: map[string]any{"nginx_test_output": testOut}}, err
 	}
